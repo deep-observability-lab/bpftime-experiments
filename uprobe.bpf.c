@@ -5,7 +5,7 @@
 
 #define NORD_ETH_P_IP    0x0008
 #define DATA_OFF_OFFSET  16
-#define EHTERTYPE_OFFSET 12
+#define ETHERTYPE_OFFSET 12
 #define PROTO_OFFSET     23
 #define SADDR_OFFSET     26
 #define DADDR_OFFSET     30
@@ -23,7 +23,8 @@ struct {
     __uint(type, BPF_MAP_TYPE_PERCPU_ARRAY);
     __uint(max_entries, 1);
     __type(key, __u32);
-    __type(value, __u32);
+    // Use __u64 (8 bytes) so value_size matches the 8-byte per-CPU stride on both Linux BPF and bpftime v0.9.0
+    __type(value, __u64);
 } sthresh SEC(".maps");
 
 struct {
@@ -60,8 +61,9 @@ static __always_inline void save_path(struct pt_regs *ctx) {
     k.leaf = PT_REGS_IP(ctx);
 
     __u64 ra = 0;
+    __u64 sp = PT_REGS_SP(ctx);
     __u64 fp = PT_REGS_FP(ctx);
-    if (bpf_probe_read_user(&ra, sizeof(ra), (void *)PT_REGS_SP(ctx)) == 0 && ra != 0) {
+    if (sp != 0 && bpf_probe_read_user(&ra, sizeof(ra), (void *)sp) == 0 && ra != 0) {
         k.frame[0] = ra;
         k.nframes = 1;
 
@@ -87,19 +89,36 @@ static __always_inline void save_path(struct pt_regs *ctx) {
     else bpf_map_update_elem(&paths, &k, &init, BPF_ANY);
 }
 
+static __always_inline void inc_counter(__u32 key) {
+    __u64 *val = bpf_map_lookup_elem(&counters, &key);
+    if (val) {
+        (*val)++;
+    } else {
+        __u64 init = 1;
+        bpf_map_update_elem(&counters, &key, &init, BPF_ANY);
+    }
+}
+
+static __always_inline void emit_event(struct pt_regs *ctx, __u32 key) {
+    __u64 t = bpf_ktime_get_ns();
+    // Payload MUST remain 12 bytes under bpftime v0.9.0 (16 bytes deadlocks SIGINT)
+    __u32 ev[3] = { key, (__u32)t, (__u32)(t >> 32) };
+    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, ev, sizeof(ev));
+}
+
 static __always_inline int match(struct pt_regs *ctx) {
-    __u8 *mbuf = (__u8 *)PT_REGS_PARM1(ctx), *buf_addr, *pkt, proto;
+    __u8 *mbuf = (__u8 *)PT_REGS_PARM1(ctx), *buf_addr = NULL, *pkt, proto = 0;
     if (!mbuf) return 0;
 
     if (bpf_probe_read_user(&buf_addr, sizeof(buf_addr), mbuf) != 0) return 0;
     if (!buf_addr) return 0;
 
-    __u16 data_off;
+    __u16 data_off = 0;
     if (bpf_probe_read_user(&data_off, sizeof(data_off), mbuf + DATA_OFF_OFFSET) != 0) return 0;
     pkt = buf_addr + data_off;
 
-    __be16 ethertype, sport, dport;
-    if (bpf_probe_read_user(&ethertype, sizeof(ethertype), pkt + EHTERTYPE_OFFSET) != 0) return 0;
+    __be16 ethertype = 0, sport = 0, dport = 0;
+    if (bpf_probe_read_user(&ethertype, sizeof(ethertype), pkt + ETHERTYPE_OFFSET) != 0) return 0;
     if (ethertype != NORD_ETH_P_IP) return 0;
 
     __u32 key = 0;
@@ -109,7 +128,7 @@ static __always_inline int match(struct pt_regs *ctx) {
     if (bpf_probe_read_user(&proto, sizeof(proto), pkt + PROTO_OFFSET) != 0) return 0;
     if (tf->proto != 0 && proto != tf->proto) return 0;
 
-    __be32 saddr, daddr;
+    __be32 saddr = 0, daddr = 0;
     if (bpf_probe_read_user(&saddr, sizeof(saddr), pkt + SADDR_OFFSET) != 0) return 0;
     if (tf->saddr != 0 && saddr != tf->saddr) return 0;
 
@@ -133,15 +152,8 @@ int do_uprobe_match(struct pt_regs *ctx) {
     if (!match(ctx)) return 0;
 
     const __u32 zkey = 0;
-    const __u32 *sth = bpf_map_lookup_elem(&sthresh, &zkey);
-    if (sth)
-        if (*sth != 0 && bpf_get_prandom_u32() >= *sth) return 0;
-
-    // added LSB specifies entry (0) or exit (1)
-    const __u32 key = (__u32)(PT_REGS_IP(ctx) << 1);
-    __u64 init = 1, *val = bpf_map_lookup_elem(&counters, &key);
-    if (val) (*val)++;
-    else bpf_map_update_elem(&counters, &key, &init, BPF_ANY);
+    const __u64 *sth = bpf_map_lookup_elem(&sthresh, &zkey);
+    if (sth && *sth != 0 && (__u64)bpf_get_prandom_u32() >= *sth) return 0;
 
     __u64 tid = bpf_get_current_pid_tgid();
     __u32 *dp = bpf_map_lookup_elem(&depths, &tid);
@@ -151,12 +163,13 @@ int do_uprobe_match(struct pt_regs *ctx) {
         dp = bpf_map_lookup_elem(&depths, &tid);
         if (!dp) return 0;
     }
+    if (*dp >= MAX_DEPTH) return 0;
 
     (*dp)++; // advance one level deeper, this also enables tracing for later uprobes
 
-    __u64 t = bpf_ktime_get_ns();
-    __u32 ev[3] = { key, (__u32)t, (__u32)(t >> 32) };
-    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, ev, sizeof(ev));
+    const __u32 key = encode_uprobe_key(PT_REGS_IP(ctx), 0);
+    inc_counter(key);
+    emit_event(ctx, key);
     return 0;
 }
 
@@ -165,20 +178,15 @@ int do_uprobe(struct pt_regs *ctx) {
     save_path(ctx);
     __u64 tid = bpf_get_current_pid_tgid();
     __u32 *dp = bpf_map_lookup_elem(&depths, &tid);
-    if (!dp || *dp == 0) return 0; // no flow matched
+    if (!dp) return 0;
 
     __u32 d = *dp;
-    if (d > MAX_DEPTH) return 0;
+    if (d == 0 || d >= MAX_DEPTH) return 0;
     (*dp)++;
 
-    __u32 key = (__u32)(PT_REGS_IP(ctx) << 1);
-    __u64 init = 1, *val = bpf_map_lookup_elem(&counters, &key);
-    if (val) (*val)++;
-    else bpf_map_update_elem(&counters, &key, &init, BPF_ANY);
-
-    __u64 t = bpf_ktime_get_ns();
-    __u32 ev[3] = { key, (__u32)t, (__u32)(t >> 32) };
-    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, ev, sizeof(ev));
+    const __u32 key = encode_uprobe_key(PT_REGS_IP(ctx), 0);
+    inc_counter(key);
+    emit_event(ctx, key);
     return 0;
 }
 
@@ -189,13 +197,11 @@ int do_uretprobe(struct pt_regs *ctx) {
     if (!dp || *dp == 0) return 0;
 
     __u32 d = *dp;
-    if (d == 0 || d > MAX_DEPTH) return 0;
-    (*dp)--; // retreat one level
+    (*dp)--; // retreat one level even if depth somehow exceeded MAX_DEPTH
+    if (d > MAX_DEPTH) return 0;
 
-    __u32 key = (__u32)((PT_REGS_IP(ctx) << 1) | 1);
-    __u64 t = bpf_ktime_get_ns();
-    __u32 ev[3] = { key, (__u32)t, (__u32)(t >> 32) };
-    bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, ev, sizeof(ev));
+    const __u32 key = encode_uprobe_key(PT_REGS_IP(ctx), 1);
+    emit_event(ctx, key);
     return 0;
 }
 
