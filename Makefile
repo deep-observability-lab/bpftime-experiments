@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: (LGPL-2.1 OR BSD-2-Clause)
 
 # change the following path to the root directory of bpftime
-BPFTROOT := path/to/bpftime
+BPFTROOT ?= path/to/bpftime
 
 OUTPUT := .output
 CLANG ?= clang
@@ -23,7 +23,7 @@ ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' \
 
 VMLINUX := $(abspath $(BPFTROOT)/third_party/vmlinux/$(ARCH)/vmlinux.h)
 
-INCLUDES := -I$(OUTPUT) -I$(BPFTROOT)third_party/libbpf/include/uapi -I$(dir $(VMLINUX))
+INCLUDES := -I$(OUTPUT) -I$(BPFTROOT)/third_party/libbpf/include/uapi -I$(dir $(VMLINUX))
 CFLAGS := -g -Wall
 ALL_LDFLAGS := $(LDFLAGS) $(EXTRA_LDFLAGS)
 
@@ -61,7 +61,7 @@ $(BPFTOOL): | $(BPFTOOL_OUTPUT)
 # Build BPF object for uprobe
 $(OUTPUT)/uprobe.bpf.o: uprobe.bpf.c uprobe.h $(LIBBPF_OBJ) $(VMLINUX) | $(OUTPUT) $(BPFTOOL)
 	$(call msg,BPF,$@)
-	$(Q)$(CLANG) -Xlinker --export-dynamic -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
+	$(Q)$(CLANG) -g -O2 -target bpf -D__TARGET_ARCH_$(ARCH) \
 		$(INCLUDES) $(CLANG_BPF_SYS_INCLUDES) \
 		-c $< -o $(OUTPUT)/uprobe.tmp.bpf.o
 	$(Q)$(BPFTOOL) gen object $@ $(OUTPUT)/uprobe.tmp.bpf.o
@@ -81,9 +81,10 @@ uprobe: $(OUTPUT)/uprobe.o $(LIBBPF_OBJ)
 	$(call msg,BINARY,$@)
 	$(Q)$(CC) $(CFLAGS) $^ $(ALL_LDFLAGS) -lelf -lz -o $@
 
-# Build post with no flags
-post: post.c
-	$(Q)gcc post.c -o post
+# Build post
+post: post.c uprobe.h
+	$(call msg,BINARY,$@)
+	$(Q)$(CC) $(CFLAGS) $< -o $@
 
 clean:
 	$(call msg,CLEAN)

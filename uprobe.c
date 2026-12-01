@@ -45,17 +45,34 @@ static void handle_lost(void *ctx, int cpu, __u64 cnt) {
     fprintf(stderr, "lost %llu events on cpu %d\n", (unsigned long long)cnt, cpu);
 }
 
+struct offlist {
+    size_t *offs;
+    size_t oi;
+};
+
+static int addoff(const char *name, size_t off, void *ctx) {
+    (void)name;
+    struct offlist *ol = ctx;
+    ol->offs[ol->oi++] = off;
+    return 0;
+}
+
 int main(int argc, char **argv) {
     if (argc != 7) {
-        fprintf(stderr, "usage: %s <proto> <src_addr> <dst_addr> <src_port>"
+        fprintf(stderr, "usage: %s <proto> <src_addr> <dst_addr> <src_port> "
                 "<dst_port> <sample_rate> (use 0 as wildcard)\n", argv[0]);
         return 1;
     }
 
     struct flow tf = {0};
     uint32_t sr, key = 0;
+    uint64_t val;
 
-    tf.proto = (uint8_t)atoi(argv[1]);
+    if (parse_u64(argv[1], 10, UINT8_MAX, &val) != 0) {
+        fprintf(stderr, "invalid protocol: %s\n", argv[1]);
+        return 1;
+    }
+    tf.proto = (uint8_t)val;
 
     if (strcmp(argv[2], "0") != 0)
         if (!inet_pton(AF_INET, argv[2], &tf.saddr)) {
@@ -69,40 +86,31 @@ int main(int argc, char **argv) {
             return 1;
         }
 
-    tf.sport = htons((uint16_t)atoi(argv[4]));
-    tf.dport = htons((uint16_t)atoi(argv[5]));
+    if (parse_u64(argv[4], 10, UINT16_MAX, &val) != 0) {
+        fprintf(stderr, "invalid source port: %s\n", argv[4]);
+        return 1;
+    }
+    tf.sport = htons((uint16_t)val);
 
-    sr = (uint32_t)atoi(argv[6]);
+    if (parse_u64(argv[5], 10, UINT16_MAX, &val) != 0) {
+        fprintf(stderr, "invalid destination port: %s\n", argv[5]);
+        return 1;
+    }
+    tf.dport = htons((uint16_t)val);
+
+    if (parse_u64(argv[6], 10, UINT32_MAX, &val) != 0) {
+        fprintf(stderr, "invalid sample rate: %s\n", argv[6]);
+        return 1;
+    }
+    sr = (uint32_t)val;
 
     // read offsets from conf file
-    fp = fopen(CONF, "r");
-    if (!fp) {
-        fprintf(stderr, "failed to fopen input file\n");
+    char line[MAX_LINE];
+    size_t offs[LINKS / 2] = {0};
+    struct offlist ol = { .offs = offs, .oi = 0 };
+    if (parse_conf(CONF, LINKS / 2, addoff, &ol) < 0)
         return 1;
-    }
-    char line[MAX_LINE], *tok, *endp;
-    size_t oi = 0, off, offs[LINKS / 2] = {0};
-    while (fgets(line, MAX_LINE, fp) && oi < LINKS / 2) {
-        line[strcspn(line, "\r\n")] = '\0';
-        tok = strtok(line, " "); // skip name
-        tok = strtok(NULL, " ");
-        while (tok && oi < LINKS / 2) {
-            errno = 0;
-            off = strtoul(tok, &endp, 0);
-            if (errno || endp == tok) {
-                fprintf(stderr, "invalid offset '%s' in %s\n", tok, CONF);
-                fclose(fp);
-                return 1;
-            }
-            offs[oi++] = off;
-            tok = strtok(NULL, " ");
-        }
-    }
-    fclose(fp);
-    if (oi == 0) {
-        fprintf(stderr, "no offsets found in %s\n", CONF);
-        return 1;
-    }
+    size_t oi = ol.oi;
 
     // find pid
     fp = popen("pidof dpdk-testpmd", "r");
@@ -181,10 +189,10 @@ int main(int argc, char **argv) {
     }
 
     if (sr != 0) {
-        uint32_t srray[ncpus];
-        for (size_t i = 0; i < ncpus; i++) srray[i] = UINT32_MAX / sr;
+        uint64_t srray[ncpus];
+        for (int i = 0; i < ncpus; i++) srray[i] = UINT32_MAX / sr;
         if (bpf_map__update_elem(skel->maps.sthresh, &key, sizeof(key),
-                                 srray, round_up(sizeof(sr), 8) * ncpus, BPF_ANY) != 0) {
+                                 srray, sizeof(srray), BPF_ANY) != 0) {
             fprintf(stderr, "failed to pass sample_rate to eBPF\n");
             err = -1;
             goto cleanup;
@@ -203,7 +211,7 @@ int main(int argc, char **argv) {
     links[0] = bpf_program__attach_uprobe(
         skel->progs.do_uprobe_match, false, -1, BINARY, offs[0]);
     if (!links[0]) {
-        fprintf(stderr, "%zu: failed to attach uprobe\n", offs[0]);
+        fprintf(stderr, "%#zx: failed to attach uprobe\n", offs[0]);
         err = -1;
         goto cleanup;
     }
@@ -211,7 +219,7 @@ int main(int argc, char **argv) {
     links[1] = bpf_program__attach_uprobe(
         skel->progs.do_uretprobe, true, -1, BINARY, offs[0]);
     if (!links[1]) {
-        fprintf(stderr, "%zu: failed to attach uretprobe\n", offs[0]);
+        fprintf(stderr, "%#zx: failed to attach uretprobe\n", offs[0]);
         err = -1;
         goto cleanup;
     }
@@ -243,7 +251,7 @@ int main(int argc, char **argv) {
 
     fp = fopen(REVF, "wb");
     if (!fp) {
-        fprintf(stderr, "failed to open revents.txt\n");
+        fprintf(stderr, "failed to open %s\n", REVF);
         err = -1;
         goto cleanup;
     }
@@ -271,11 +279,11 @@ int main(int argc, char **argv) {
 
     fp = fopen(RCOUF, "wb");
     if (!fp) {
-        fprintf(stderr, "failed to open rcounts.txt\n");
+        fprintf(stderr, "failed to open %s\n", RCOUF);
         err = -1;
         goto cleanup;
     }
-    // also write binary base to rcounts.txt
+    // also write binary base to rcounts.bin
     fwrite(&base, sizeof(uint64_t), 1, fp);
     uint32_t *prev_key = NULL;
     while (bpf_map__get_next_key(skel->maps.counters, prev_key, &key, sizeof(key)) == 0
