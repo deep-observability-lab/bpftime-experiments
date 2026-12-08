@@ -56,6 +56,14 @@ const char* getname(uint32_t key, struct map *maps, uint8_t mi) {
     return name ? name : "unknown";
 }
 
+static void print_node(uint32_t key, uint64_t count, struct map *maps, uint8_t mi, int cycle) {
+    const char *name = getname(key, maps, mi);
+    if (mi > 0 && key == maps[0].key)
+        printf(">>> %s (%" PRIu64 ") <<< [FILTER]%s\n", name, count, cycle ? " [cycle]" : "");
+    else
+        printf("%s (%" PRIu64 ")%s\n", name, count, cycle ? " [cycle]" : "");
+}
+
 void print_tree(uint32_t current_caller, struct map *maps, uint8_t mi,
                 struct edge *edges, uint32_t ei, int depth, uint32_t *path) {
     if (depth >= MAX_DEPTH) return;
@@ -66,7 +74,6 @@ void print_tree(uint32_t current_caller, struct map *maps, uint8_t mi,
                 else printf("    ");
             }
 
-            const char *callee_name = getname(edges[i].callee, maps, mi);
             int cycle = 0;
             for (int d = 0; d < depth; d++) {
                 if (path[d] == edges[i].callee) {
@@ -74,11 +81,8 @@ void print_tree(uint32_t current_caller, struct map *maps, uint8_t mi,
                     break;
                 }
             }
-            if (cycle) {
-                printf("%s (%" PRIu64 ") [cycle]\n", callee_name, edges[i].count);
-                continue;
-            }
-            printf("%s (%" PRIu64 ")\n", callee_name, edges[i].count);
+            print_node(edges[i].callee, edges[i].count, maps, mi, cycle);
+            if (cycle) continue;
 
             path[depth] = edges[i].callee;
             print_tree(edges[i].callee, maps, mi, edges, ei, depth + 1, path);
@@ -91,8 +95,8 @@ void print_graph(struct map *maps, uint8_t mi, struct edge *edges, uint32_t ei) 
     for (uint32_t i = 0; i < ei; i++) {
         if (edges[i].caller == 0) {
             puts("");
-            const char *root_name = getname(edges[i].callee, maps, mi);
-            printf(" %s (%" PRIu64 ")\n", root_name, edges[i].count);
+            putchar(' ');
+            print_node(edges[i].callee, edges[i].count, maps, mi, 0);
             path[0] = edges[i].callee;
             print_tree(edges[i].callee, maps, mi, edges, ei, 1, path);
         }

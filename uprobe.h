@@ -11,11 +11,13 @@
 #include <string.h>
 #endif
 
-#define REVF      "revents.bin"
-#define RCOUF     "rcounts.bin"
-#define MAX_LINE  1024
-#define FUNC      32
-#define MAX_DEPTH 1024
+#define REVF          "revents.bin"
+#define RCOUF         "rcounts.bin"
+#define MAX_LINE      1024
+#define FUNC          64
+#define MAX_DEPTH     1024
+#define MAX_STAGED    64
+#define MAX_PRE_DEPTH 16
 
 // added LSB specifies entry (0) or exit (1)
 #define KEY_ENCODE(ip, is_exit)   ((__u32)((((ip) << 1) | ((is_exit) & 1U))))
@@ -28,6 +30,26 @@ struct flow {
     __be32 daddr;
     __be16 sport;
     __be16 dport;
+};
+
+struct staged_event {
+    __u32 key;
+    __u32 ts_lo;
+    __u32 ts_hi;
+};
+
+struct thread_stage {
+    __u32 count;
+    __u32 open_depth;
+    __u32 suppressed;
+    __u32 floor;
+    __u32 anc_depth;
+    __u32 exited_mask;
+    __u32 child_mask;
+    __u32 ancestors[MAX_PRE_DEPTH];
+    __u32 idle_exited[MAX_PRE_DEPTH];
+    struct staged_event stack[MAX_PRE_DEPTH];
+    struct staged_event events[MAX_STAGED];
 };
 
 #if !defined(__VMLINUX_H__) && !defined(__bpf__)
@@ -56,7 +78,7 @@ static inline int parse_conf(const char *path, size_t max_entries,
     while (fgets(line, MAX_LINE, fp) && count < max_entries) {
         line[strcspn(line, "\r\n")] = '\0';
         name = strtok(line, " \t");
-        if (!name) continue;
+        if (!name || name[0] == '#') continue;
         tok = strtok(NULL, " \t");
         while (tok && count < max_entries) {
             uint64_t off;

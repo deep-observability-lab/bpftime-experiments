@@ -217,7 +217,7 @@ int main(int argc, char **argv) {
     }
     // exit
     links[1] = bpf_program__attach_uprobe(
-        skel->progs.do_uretprobe, true, -1, BINARY, offs[0]);
+        skel->progs.do_uretprobe_match, true, -1, BINARY, offs[0]);
     if (!links[1]) {
         fprintf(stderr, "%#zx: failed to attach uretprobe\n", offs[0]);
         err = -1;
