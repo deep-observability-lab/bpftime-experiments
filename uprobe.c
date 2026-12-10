@@ -20,7 +20,7 @@
 
 #define BINARY   "/usr/local/bin/dpdk-testpmd"
 #define CONF     "funcs.conf"
-#define LINKS    1024
+#define LINKS    (FUNC * 2)
 #define PAGEC    2048
 #define MAX_PATH 64
 #define MAX_NAME 256
@@ -28,17 +28,21 @@
 static int libbpf_print_fn(enum libbpf_print_level level, const char *format,
                            va_list args) { return vfprintf(stderr, format, args); }
 
-static volatile bool exiting = false;
+static volatile sig_atomic_t exiting = 0;
 
-static void sig_handler(int sig) { exiting = true; }
-
-FILE *fp;
+static void sig_handler(int sig) { (void)sig; exiting = 1; }
 
 static void handle_event(void *ctx, int cpu, void *data, unsigned int size) {
-    if (!fp || !data || size < 12) return;
-    fwrite(data, sizeof(uint32_t), 1, fp);
-    fwrite(&cpu, sizeof(uint32_t), 1, fp);
-    fwrite((char *)data + 4, sizeof(uint64_t), 1, fp); // timestamp
+    FILE *ev_fp = ctx;
+    if (!ev_fp || !data || size < 12) return;
+    uint32_t rec[4];
+    memcpy(&rec[0], data, sizeof(uint32_t));
+    rec[1] = (uint32_t)cpu;
+    memcpy(&rec[2], (char *)data + 4, sizeof(uint64_t)); // timestamp
+    if (fwrite(rec, sizeof(rec), 1, ev_fp) != 1) {
+        fprintf(stderr, "failed to write event to %s\n", REVF);
+        exiting = 1;
+    }
 }
 
 static void handle_lost(void *ctx, int cpu, __u64 cnt) {
@@ -48,11 +52,21 @@ static void handle_lost(void *ctx, int cpu, __u64 cnt) {
 struct offlist {
     size_t *offs;
     size_t oi;
+    size_t max;
 };
 
 static int addoff(const char *name, size_t off, void *ctx) {
-    (void)name;
     struct offlist *ol = ctx;
+    for (size_t i = 0; i < ol->oi; i++) {
+        if (ol->offs[i] == off) {
+            fprintf(stderr, "warning: duplicate offset %#zx (%s), skipping\n", off, name);
+            return 1;
+        }
+    }
+    if (ol->oi >= ol->max) {
+        fprintf(stderr, "too many offsets in %s (max %zu)\n", CONF, ol->max);
+        return -1;
+    }
     ol->offs[ol->oi++] = off;
     return 0;
 }
@@ -106,37 +120,37 @@ int main(int argc, char **argv) {
 
     // read offsets from conf file
     char line[MAX_LINE];
-    size_t offs[LINKS / 2] = {0};
-    struct offlist ol = { .offs = offs, .oi = 0 };
-    if (parse_conf(CONF, LINKS / 2, addoff, &ol) < 0)
+    size_t offs[FUNC] = {0};
+    struct offlist ol = { .offs = offs, .oi = 0, .max = FUNC };
+    if (parse_conf(CONF, FUNC, addoff, &ol) < 0)
         return 1;
     size_t oi = ol.oi;
 
     // find pid
-    fp = popen("pidof dpdk-testpmd", "r");
-    if (!fp) {
+    FILE *pfp = popen("pidof dpdk-testpmd", "r");
+    if (!pfp) {
         fprintf(stderr, "popen failed\n");
         return 1;
     }
     int pid;
-    if (fscanf(fp, "%d", &pid) != 1) {
+    if (fscanf(pfp, "%d", &pid) != 1) {
         fprintf(stderr, "pid not found\n");
-        pclose(fp);
+        pclose(pfp);
         return 1;
     }
-    pclose(fp);
+    pclose(pfp);
 
     // get binary base
     char path[MAX_PATH], name[MAX_NAME];
     snprintf(path, MAX_PATH, "/proc/%d/maps", pid);
-    fp = fopen(path, "r");
-    if (!fp) {
+    FILE *mfp = fopen(path, "r");
+    if (!mfp) {
         fprintf(stderr, "failed to fopen /proc/maps\n");
         return 1;
     }
     uint64_t base;
     int err = 1;
-    while (fgets(line, MAX_LINE, fp)) {
+    while (fgets(line, MAX_LINE, mfp)) {
         // format: address perms offset dev inode filename
         if (sscanf(line, "%" SCNx64 "-%*x %*s %*s %*s %*d %255s", &base, name) == 2
             && strcmp(name, BINARY) == 0) {
@@ -144,7 +158,7 @@ int main(int argc, char **argv) {
             break;
         }
     }
-    fclose(fp);
+    fclose(mfp);
     if (err) {
         fprintf(stderr, "bin base not found\n");
         return 1;
@@ -154,8 +168,13 @@ int main(int argc, char **argv) {
     libbpf_set_print(libbpf_print_fn);
 
     /* Cleaner handling of Ctrl-C */
-    signal(SIGINT, sig_handler);
-    signal(SIGTERM, sig_handler);
+    struct sigaction sa = {0};
+    sa.sa_handler = sig_handler;
+    sigemptyset(&sa.sa_mask);
+    if (sigaction(SIGINT, &sa, NULL) != 0 || sigaction(SIGTERM, &sa, NULL) != 0) {
+        fprintf(stderr, "failed to install signal handlers\n");
+        return 1;
+    }
 
     int ncpus = libbpf_num_possible_cpus();
     if (ncpus <= 0) {
@@ -166,6 +185,7 @@ int main(int argc, char **argv) {
     uint64_t counts[ncpus], tcount;
     struct bpf_link *links[LINKS] = {0};
     struct perf_buffer *pb = NULL;
+    FILE *ev_fp = NULL, *cnt_fp = NULL;
     int pret;
 
     /* Load and verify BPF application */
@@ -188,16 +208,9 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (sr != 0) {
-        uint64_t srray[ncpus];
-        for (int i = 0; i < ncpus; i++) srray[i] = UINT32_MAX / sr;
-        if (bpf_map__update_elem(skel->maps.sthresh, &key, sizeof(key),
-                                 srray, sizeof(srray), BPF_ANY) != 0) {
-            fprintf(stderr, "failed to pass sample_rate to eBPF\n");
-            err = -1;
-            goto cleanup;
-        }
-    }
+    if (sr != 0)
+        tf.sthresh = UINT32_MAX / sr;
+    tf.has_filter = (tf.proto || tf.saddr || tf.daddr || tf.sport || tf.dport) ? 1 : 0;
 
     if (bpf_map__update_elem(skel->maps.target,
                              &key, sizeof(key), &tf, sizeof(tf), BPF_ANY) != 0) {
@@ -242,20 +255,20 @@ int main(int argc, char **argv) {
         }
     }
 
-    pb = perf_buffer__new(bpf_map__fd(skel->maps.events), PAGEC, handle_event, handle_lost, NULL, NULL);
+    ev_fp = fopen(REVF, "wb");
+    if (!ev_fp) {
+        fprintf(stderr, "failed to open %s\n", REVF);
+        err = -1;
+        goto cleanup;
+    }
+
+    pb = perf_buffer__new(bpf_map__fd(skel->maps.events), PAGEC, handle_event, handle_lost, ev_fp, NULL);
     if (!pb) {
         fprintf(stderr, "perf_buffer__new failed\n");
         err = -1;
         goto cleanup;
     }
 
-    fp = fopen(REVF, "wb");
-    if (!fp) {
-        fprintf(stderr, "failed to open %s\n", REVF);
-        err = -1;
-        goto cleanup;
-    }
-    
     // offset to change time to UTC
     struct timespec rt, mt;
     clock_gettime(CLOCK_REALTIME, &rt);
@@ -264,7 +277,11 @@ int main(int argc, char **argv) {
         (uint64_t)rt.tv_sec * 1000000000ULL + rt.tv_nsec,
         (uint64_t)mt.tv_sec * 1000000000ULL + mt.tv_nsec,
     };
-    fwrite(hdr, sizeof(hdr), 1, fp);
+    if (fwrite(hdr, sizeof(hdr), 1, ev_fp) != 1) {
+        fprintf(stderr, "failed to write header to %s\n", REVF);
+        err = -1;
+        goto cleanup;
+    }
 
     while (!exiting) {
         pret = perf_buffer__poll(pb, 100);
@@ -275,29 +292,47 @@ int main(int argc, char **argv) {
         }
     }
 
-    fclose(fp);
+    if (fclose(ev_fp) != 0) {
+        fprintf(stderr, "failed to close %s\n", REVF);
+        err = -1;
+    }
+    ev_fp = NULL;
 
-    fp = fopen(RCOUF, "wb");
-    if (!fp) {
+    cnt_fp = fopen(RCOUF, "wb");
+    if (!cnt_fp) {
         fprintf(stderr, "failed to open %s\n", RCOUF);
         err = -1;
         goto cleanup;
     }
     // also write binary base to rcounts.bin
-    fwrite(&base, sizeof(uint64_t), 1, fp);
+    if (fwrite(&base, sizeof(uint64_t), 1, cnt_fp) != 1) {
+        fprintf(stderr, "failed to write binary base to %s\n", RCOUF);
+        err = -1;
+        goto cleanup;
+    }
     uint32_t *prev_key = NULL;
     while (bpf_map__get_next_key(skel->maps.counters, prev_key, &key, sizeof(key)) == 0
            && bpf_map__lookup_elem(skel->maps.counters, &key, sizeof(key),
                                    counts, round_up(sizeof(uint64_t), 8) * ncpus, 0) == 0) {
-            prev_key = &key;
-            tcount = 0;
-            for (size_t i = 0; i < ncpus; i++) tcount += counts[i];
-            fwrite(&key, sizeof(uint32_t), 1, fp);
-            fwrite(&tcount, sizeof(uint64_t), 1, fp);
+        prev_key = &key;
+        tcount = 0;
+        for (size_t i = 0; i < (size_t)ncpus; i++) tcount += counts[i];
+        if (fwrite(&key, sizeof(uint32_t), 1, cnt_fp) != 1
+            || fwrite(&tcount, sizeof(uint64_t), 1, cnt_fp) != 1) {
+            fprintf(stderr, "failed to write counter to %s\n", RCOUF);
+            err = -1;
+            goto cleanup;
         }
-    fclose(fp);
+    }
+    if (fclose(cnt_fp) != 0) {
+        fprintf(stderr, "failed to close %s\n", RCOUF);
+        err = -1;
+    }
+    cnt_fp = NULL;
 
 cleanup:
+    if (cnt_fp) fclose(cnt_fp);
+    if (ev_fp) fclose(ev_fp);
     for (size_t i = 0; i < LINKS && links[i]; i++)
         bpf_link__destroy(links[i]);
     if (pb) perf_buffer__free(pb);

@@ -16,7 +16,6 @@
 #define MAX_LINE      1024
 #define FUNC          64
 #define MAX_DEPTH     1024
-#define MAX_STAGED    64
 #define MAX_PRE_DEPTH 16
 
 // added LSB specifies entry (0) or exit (1)
@@ -25,11 +24,13 @@
 #define KEY_DECODE_OFF(key, base) (((key) - (__u32)((base) << 1)) >> 1)
 
 struct flow {
-    __u8   proto;
+    __u64  sthresh;
     __be32 saddr;
     __be32 daddr;
     __be16 sport;
     __be16 dport;
+    __u8   proto;
+    __u8   has_filter;
 };
 
 struct staged_event {
@@ -39,17 +40,13 @@ struct staged_event {
 };
 
 struct thread_stage {
-    __u32 count;
+    __u32 depth;
     __u32 open_depth;
     __u32 suppressed;
     __u32 floor;
-    __u32 anc_depth;
-    __u32 exited_mask;
-    __u32 child_mask;
-    __u32 ancestors[MAX_PRE_DEPTH];
-    __u32 idle_exited[MAX_PRE_DEPTH];
+    __u32 pre_overflow;
+    __u32 pad;
     struct staged_event stack[MAX_PRE_DEPTH];
-    struct staged_event events[MAX_STAGED];
 };
 
 #if !defined(__VMLINUX_H__) && !defined(__bpf__)
@@ -73,26 +70,34 @@ static inline int parse_conf(const char *path, size_t max_entries,
         fprintf(stderr, "failed to fopen %s\n", path);
         return -1;
     }
-    char line[MAX_LINE], *name, *tok;
+    char line[MAX_LINE], *name, *tok, *saveptr;
     size_t count = 0;
-    while (fgets(line, MAX_LINE, fp) && count < max_entries) {
+    while (fgets(line, MAX_LINE, fp)) {
         line[strcspn(line, "\r\n")] = '\0';
-        name = strtok(line, " \t");
+        name = strtok_r(line, " \t", &saveptr);
         if (!name || name[0] == '#') continue;
-        tok = strtok(NULL, " \t");
-        while (tok && count < max_entries) {
+        tok = strtok_r(NULL, " \t", &saveptr);
+        while (tok) {
             uint64_t off;
             if (parse_u64(tok, 0, SIZE_MAX, &off) != 0) {
                 fprintf(stderr, "invalid offset '%s' in %s\n", tok, path);
                 fclose(fp);
                 return -1;
             }
-            if (cb(name, (size_t)off, ctx) != 0) {
+            int rc = cb(name, (size_t)off, ctx);
+            if (rc < 0) {
                 fclose(fp);
                 return -1;
             }
-            count++;
-            tok = strtok(NULL, " \t");
+            if (rc == 0) {
+                count++;
+                if (count > max_entries) {
+                    fprintf(stderr, "too many offsets in %s (max %zu)\n", path, max_entries);
+                    fclose(fp);
+                    return -1;
+                }
+            }
+            tok = strtok_r(NULL, " \t", &saveptr);
         }
     }
     fclose(fp);

@@ -18,6 +18,7 @@ struct map {
 struct maplist {
     struct map *maps;
     uint8_t mi;
+    size_t max;
 };
 
 struct stack {
@@ -37,6 +38,16 @@ static int addmap(const char *name, size_t off, void *ctx) {
         return -1;
     }
     struct maplist *ml = ctx;
+    for (uint8_t i = 0; i < ml->mi; i++) {
+        if (ml->maps[i].key == (uint32_t)off) {
+            fprintf(stderr, "warning: duplicate offset %#zx (%s), skipping\n", off, name);
+            return 1;
+        }
+    }
+    if (ml->mi >= ml->max) {
+        fprintf(stderr, "too many offsets (max %zu)\n", ml->max);
+        return -1;
+    }
     ml->maps[ml->mi].key = (uint32_t)off;
     strncpy(ml->maps[ml->mi].name, name, MAX_NAME - 1);
     ml->maps[ml->mi].name[MAX_NAME - 1] = '\0';
@@ -110,7 +121,7 @@ int main(int argc, char **argv) {
         return 1;
     }
     struct map maps[FUNC] = {0};
-    struct maplist ml = { .maps = maps, .mi = 0 };
+    struct maplist ml = { .maps = maps, .mi = 0, .max = FUNC };
     if (parse_conf(argv[1], FUNC, addmap, &ml) < 0)
         return 1;
     uint8_t mi = ml.mi;
@@ -139,6 +150,11 @@ int main(int argc, char **argv) {
         if (fname)
             printf("%-35s | %" PRIu64 "\n", fname, count);
     }
+    if (ferror(fp)) {
+        fprintf(stderr, "error reading %s\n", RCOUF);
+        fclose(fp);
+        return 1;
+    }
     fclose(fp);
 
     fp = fopen(REVF, "rb");
@@ -159,7 +175,12 @@ int main(int argc, char **argv) {
     uint32_t cpu, ei = 0;
     uint64_t ts;
     struct stack st = {0};
-    struct edge e, edges[MAX_EDGE] = {0};
+    struct edge e, *edges = calloc(MAX_EDGE, sizeof(*edges));
+    if (!edges) {
+        fprintf(stderr, "failed to allocate edge table\n");
+        fclose(fp);
+        return 1;
+    }
     puts("\n----<entry and exit events>----");
     while (fread(&key, sizeof(uint32_t), 1, fp) == 1
        && fread(&cpu, sizeof(uint32_t), 1, fp) == 1
@@ -199,6 +220,7 @@ int main(int argc, char **argv) {
                 st.addrs[st.depth++] = key;
             else {
                 fprintf(stderr, "call stack exceeded MAX_DEPTH (%d), aborting\n", MAX_DEPTH);
+                free(edges);
                 fclose(fp);
                 return 1;
             }
@@ -215,10 +237,17 @@ int main(int argc, char **argv) {
                 is_exit ? "EXIT " : "ENTER", fname, cpu);
         }
     }
+    if (ferror(fp)) {
+        fprintf(stderr, "error reading %s\n", REVF);
+        free(edges);
+        fclose(fp);
+        return 1;
+    }
     fclose(fp);
 
     puts("\n----<function graph>----");
     print_graph(maps, mi, edges, ei);
+    free(edges);
 
     return 0;
 }
