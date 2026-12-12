@@ -37,6 +37,7 @@ bpftime-experiments/
 ├── uprobe.c         # libbpf loader: validates filter args & sample_rate, parses & deduplicates flat funcs.conf (up to FUNC=64 offsets), attaches filter on offs[0] and unified probes on offs[1..], installs sigaction() handlers, polls perf buffer via ctx, writes `revents.bin` and `rcounts.bin`
 ├── uprobe.h         # Shared constants & helpers: filenames (revents.bin, rcounts.bin), MAX_LINE, FUNC (=64), MAX_DEPTH (=1024), MAX_PRE_DEPTH (=16), struct flow (with sample_rate/has_filter) / staged_event / thread_stage, KEY_* macros, parse_u64(), reentrant parse_conf()
 ├── post.c           # Post-processor: decodes rcounts.bin/revents.bin into a call-count table, UTC (`-a`, default) or boot-relative (`-r`) timestamped ENTER/EXIT trace, and cycle-safe indented function graph (defaults to funcs.conf; heap-allocated edge table, ferror() checks)
+├── gen_funcs.sh     # Static funcs.conf generator: extracts ELF FUNC symbols (VirtAddr->file offset via PT_LOAD), traces direct calls per CU via objdump -d, classifies struct rte_mbuf * 1st-arg filter candidates via DWARF (pyelftools), and enforces the 64-offset cap
 ├── funcs.conf       # Input: flat "<function_name> <offset> [<offset> ...]" lines (40 functions, 46 offsets; line 1 is the filter) inside dpdk-testpmd (tracked in git despite *.conf in .gitignore)
 └── .gitignore       # Ignores .output/, uprobe, post, *.txt, *.bin (run outputs) and *.conf
 ```
@@ -260,7 +261,16 @@ The current file lists 40 functions and 46 offsets (covering the full `dpdk-test
 
 #### 3.1.1 Generating `funcs.conf` offsets
 
-Offsets are taken from the ELF symbol table of the installed binary with `readelf`. For each function:
+You can regenerate `funcs.conf` automatically from any unstripped debug `dpdk-testpmd` binary with `./gen_funcs.sh` (requires `readelf`, `objdump`, and `python3-pyelftools`):
+
+```bash
+./gen_funcs.sh                                         # defaults: -b /usr/local/bin/dpdk-testpmd -o funcs.conf -n 64 -p net_tap -f io
+./gen_funcs.sh -b /path/to/dpdk-testpmd -o funcs.conf -n 64 -p net_tap -f io
+```
+
+`gen_funcs.sh` converts symbol `VirtAddr` values to ELF file offsets using `readelf -lW` executable `PT_LOAD` segments, runs targeted per-CU `objdump -d` call-graph reachability from the forwarding engine (`-f`) and PMD RX/TX burst (`-p`, bridged via DWARF CU paths to handle DPDK's indirect function-pointer dispatch) so only reachable copies of multi-offset `static inline` functions are emitted, inspects DWARF `DW_TAG_formal_parameter` types to place `rte_net_get_ptype` on line 1 followed by all other `(const) struct rte_mbuf *` 1st-argument filter candidates, and caps total offsets at `-n` (default `64`, matching `FUNC` in `uprobe.h`).
+
+Alternatively, to look up individual offsets manually from the ELF symbol table with `readelf`:
 
 ```bash
 readelf -Ws /usr/local/bin/dpdk-testpmd | grep <func>
