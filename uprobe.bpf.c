@@ -108,7 +108,14 @@ static __always_inline int match_ipv4_hdr(const struct flow *tf,
     return 1;
 }
 
-static __always_inline int match(struct pt_regs *ctx) {
+static __always_inline int sample_keep(struct thread_stage *st, __u32 sr) {
+    if (sr == 0) return 1;
+    if (++st->sample_cnt < sr) return 0;
+    st->sample_cnt = 0;
+    return 1;
+}
+
+static __always_inline int match(struct pt_regs *ctx, struct thread_stage *st) {
     __u8 *mbuf = (__u8 *)PT_REGS_PARM1(ctx);
     if (!mbuf) return 0;
 
@@ -117,7 +124,7 @@ static __always_inline int match(struct pt_regs *ctx) {
     if (!tf) return 0;
 
     if (!tf->has_filter)
-        return tf->sthresh == 0 || bpf_get_prandom_u32() < tf->sthresh;
+        return sample_keep(st, tf->sample_rate);
 
     struct mbuf_hdr mh;
     if (bpf_probe_read_user(&mh, sizeof(mh), mbuf) != 0 || !mh.buf_addr)
@@ -200,9 +207,7 @@ static __always_inline int match(struct pt_regs *ctx) {
     }
 
     if (!matched) return 0;
-    if (tf->sthresh != 0 && bpf_get_prandom_u32() >= tf->sthresh)
-        return 0;
-    return 1;
+    return sample_keep(st, tf->sample_rate);
 }
 
 static __always_inline void record(struct pt_regs *ctx, struct thread_stage *st) {
@@ -261,7 +266,7 @@ int do_uprobe_match(struct pt_regs *ctx) {
     struct thread_stage *st = bpf_map_lookup_elem(&staging_map, &zkey);
     if (!st) return 0;
 
-    if (st->suppressed > 0 || !match(ctx)) {
+    if (st->suppressed > 0 || !match(ctx, st)) {
         st->suppressed++;
         return 0;
     }

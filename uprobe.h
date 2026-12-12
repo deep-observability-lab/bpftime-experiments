@@ -24,7 +24,7 @@
 #define KEY_DECODE_OFF(key, base) (((key) - (__u32)((base) << 1)) >> 1)
 
 struct flow {
-    __u64  sthresh;
+    __u32  sample_rate;
     __be32 saddr;
     __be32 daddr;
     __be16 sport;
@@ -45,7 +45,7 @@ struct thread_stage {
     __u32 suppressed;
     __u32 floor;
     __u32 pre_overflow;
-    __u32 pad;
+    __u32 sample_cnt;
     struct staged_event stack[MAX_PRE_DEPTH];
 };
 

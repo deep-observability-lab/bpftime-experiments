@@ -208,8 +208,7 @@ int main(int argc, char **argv) {
         goto cleanup;
     }
 
-    if (sr != 0)
-        tf.sthresh = UINT32_MAX / sr;
+    tf.sample_rate = sr > 1 ? sr : 0;
     tf.has_filter = (tf.proto || tf.saddr || tf.daddr || tf.sport || tf.dport) ? 1 : 0;
 
     if (bpf_map__update_elem(skel->maps.target,

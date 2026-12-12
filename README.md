@@ -6,7 +6,7 @@ This project uses **[bpftime](https://github.com/eunomia-bpf/bpftime)**, a users
 * **read packet headers** (Ethernet, optional 802.1Q/802.1ad VLAN tags, IPv4 with variable `IHL`, IPIP/GRE inner IPv4, IPv6 `nexthdr`, and TCP/UDP/SCTP ports, plus a zero-read wildcard fast path when all filter fields are `0`) from the `struct rte_mbuf` passed as the first argument to the first offset (`offs[0]`),
 * **trace conditionally**: only flows whose packet matches a user-supplied 5-tuple filter are counted and reported,
 * **isolate the filter subtree**: active pre-filter caller frames open before the filter hook (such as `start_pkt_forward_on_core` → `run_pkt_fwd_on_lcore` → `pkt_burst_io_forward` → `common_fwd_stream_receive` → `rte_eth_rx_burst` → `pmd_rx_burst`) are staged per CPU in a lock-free `BPF_MAP_TYPE_PERCPU_ARRAY` with their original timestamps via one unified probe pair, flushed retroactively into `floor` on a kept match so only the filter (`offs[0]`) and its descendants are recorded (excluding post-filter siblings and TX functions), and popped in O(1) without timestamping on idle exits or mismatches,
-* **sample** those matches: a `sample_rate` of `N` keeps a probabilistic subset of filter hits (`0` keeps every match), and a kept hit flushes its staged pre-filter ancestors and enables nested/post-filter tracing under it,
+* **sample** those matches deterministically: a `sample_rate` of `N` keeps every `N`-th matching filter hit (`0` or `1` keeps every match) via a per-CPU counter (`st->sample_cnt`), and a kept hit flushes its staged pre-filter ancestors and traces its call subtree,
 * **stream entry/exit events** to userspace through a **perf event buffer** (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`).
 
 The loader writes the raw results to two binary files. A separate **post-processing tool** (`post`) turns them into per-function call counts, an ENTER/EXIT event trace, and a caller→callee **function graph**.
@@ -35,7 +35,7 @@ bpftime-experiments/
 ├── Makefile         # Builds libbpf, bpftool, the eBPF object, the skeleton, `uprobe` and `post` (set BPFTROOT via env or CLI)
 ├── uprobe.bpf.c     # eBPF programs: do_uprobe_match / do_uretprobe_match (wildcard fast path + VLAN/IPv4/IHL/IPIP/GRE/IPv6 filter + inline sampler + ancestor flush/suppress), unified do_uprobe / do_uretprobe (lock-free per-CPU open-ancestor staging + filter-only subtree recording + depth-cap guards), maps
 ├── uprobe.c         # libbpf loader: validates filter args & sample_rate, parses & deduplicates flat funcs.conf (up to FUNC=64 offsets), attaches filter on offs[0] and unified probes on offs[1..], installs sigaction() handlers, polls perf buffer via ctx, writes `revents.bin` and `rcounts.bin`
-├── uprobe.h         # Shared constants & helpers: filenames (revents.bin, rcounts.bin), MAX_LINE, FUNC (=64), MAX_DEPTH (=1024), MAX_PRE_DEPTH (=16), struct flow (with sthresh/has_filter) / staged_event / thread_stage, KEY_* macros, parse_u64(), reentrant parse_conf()
+├── uprobe.h         # Shared constants & helpers: filenames (revents.bin, rcounts.bin), MAX_LINE, FUNC (=64), MAX_DEPTH (=1024), MAX_PRE_DEPTH (=16), struct flow (with sample_rate/has_filter) / staged_event / thread_stage, KEY_* macros, parse_u64(), reentrant parse_conf()
 ├── post.c           # Post-processor: decodes rcounts.bin/revents.bin into a call-count table, UTC-timestamped ENTER/EXIT trace, and cycle-safe indented function graph (heap-allocated edge table, ferror() checks)
 ├── funcs.conf       # Input: flat "<function_name> <offset> [<offset> ...]" lines (40 functions, 46 offsets; line 1 is the filter) inside dpdk-testpmd (tracked in git despite *.conf in .gitignore)
 └── .gitignore       # Ignores .output/, uprobe, post, *.txt, *.bin (run outputs) and *.conf
@@ -224,7 +224,7 @@ All experiments share **one** eBPF object (`uprobe.bpf.c`) and **one** loader (`
 | Counting function calls | **Yes** | `counters` map in `uprobe.bpf.c`, dumped by `uprobe.c`, printed by `post.c` |
 | Packet (header) tracing | **Yes** Headers are parsed and used for filtering| `uprobe.bpf.c` |
 | Conditional tracing | **Yes**, a 5-tuple filter with `0` as a wildcard | `target` map + CLI args of `uprobe` |
-| Probability sampling | **Yes**, keep about `1/N` of the matches of the first probed function (`0` keeps all) | `target.sthresh` field + `sample_rate` argument of `uprobe` (section 3.10) |
+| Deterministic sampling | **Yes**, keep every `N`-th match of the first probed function (`0` or `1` keeps all) | `target.sample_rate` + per-CPU `st->sample_cnt` + `sample_rate` argument of `uprobe` (section 3.10) |
 | uprobe / uretprobe attachment | **Yes** | `do_uprobe_match`/`do_uretprobe_match` (offs[0]), unified `do_uprobe`/`do_uretprobe` (offs[1..]) via `bpf_program__attach_uprobe()` |
 | Retroactive pre-filter tracing (open-ancestor staging) | **Yes** | Lock-free `staging_map` (`BPF_MAP_TYPE_PERCPU_ARRAY`) + automatic loop-wrapper detection in `uprobe.bpf.c` (section 3.8) |
 | Ring buffer | **No.** There is no `BPF_MAP_TYPE_RINGBUF` / `ring_buffer__*` anywhere in the code. | — |
@@ -320,7 +320,7 @@ else bpf_map_update_elem(&counters, &key, &init, BPF_ANY);
 
 When the loader exits (Ctrl-C / SIGTERM), `uprobe.c` iterates the map with `bpf_map__get_next_key`, sums the per-CPU values, and writes them to `rcounts.bin`. Before the counts, it writes the testpmd load base so that `post` can turn runtime addresses back into file offsets.
 
-> Only **entries** are counted, and only for calls that **pass the packet filter** (section 3.4) and **are kept by the sampler** (section 3.10), plus any probed functions called nested inside them while the thread's `depths` counter is above zero. The filter and sampler run on the first offset in `funcs.conf`.
+> Only **entries** are counted, and only for calls that **pass the packet filter** (section 3.4) and **are kept by the sampler** (section 3.10), plus any probed functions called nested inside them while the thread's `depth` counter is above zero. The filter and sampler run on the first offset in `funcs.conf`.
 
 ### 3.3 Experiment: packet header tracing (argument tracing)
 
@@ -328,7 +328,7 @@ When the loader exits (Ctrl-C / SIGTERM), `uprobe.c` iterates the map with `bpf_
 
 **Hook:** `do_uprobe_match`, attached **only to the first offset** (`offs[0]`) in `funcs.conf`. Its **first function argument** (`PT_REGS_PARM1(ctx)`) is treated as a `struct rte_mbuf *`. Subsequent offsets use `do_uprobe` and do **not** read `PT_REGS_PARM1(ctx)`.
 
-**How it works.** When all 5 filter fields are `0` (`!tf->has_filter`), `match()` returns immediately (after checking `mbuf != NULL` and `tf->sthresh`) with **zero `bpf_probe_read_user()` calls**, matching all packet types (ARP, VLAN/QinQ, IPv4, IPv6, GRE, IPIP, ICMP, short frames). When any filter field is non-zero, `match()` reads the mbuf header (`buf_addr` at offset 0, `data_off` at offset 16, and `data_len` at offset 40) in one 42-byte `bpf_probe_read_user` (`struct mbuf_hdr`), bounds-checks `data_len >= 34`, and reads `pkt + 12` into `struct eth_ipv4_fast` (26 bytes) for the untagged IPv4 fast path (2 helper calls total):
+**How it works.** When all 5 filter fields are `0` (`!tf->has_filter`), `match()` returns immediately (after checking `mbuf != NULL` and `sample_keep()`) with **zero `bpf_probe_read_user()` calls**, matching all packet types (ARP, VLAN/QinQ, IPv4, IPv6, GRE, IPIP, ICMP, short frames). When any filter field is non-zero, `match()` reads the mbuf header (`buf_addr` at offset 0, `data_off` at offset 16, and `data_len` at offset 40) in one 42-byte `bpf_probe_read_user` (`struct mbuf_hdr`), bounds-checks `data_len >= 34`, and reads `pkt + 12` into `struct eth_ipv4_fast` (26 bytes) for the untagged IPv4 fast path (2 helper calls total):
 
 * **802.1Q (`0x8100`) / 802.1ad QinQ (`0x88a8`):** peels up to two 4-byte VLAN tags before inspecting the encapsulated L3 header.
 * **IPv4 (`0x0800`):** validates `version == 4` and variable header length `ihl = (ver_ihl & 0x0f) * 4` (`>= 20`), checks `data_len` bounds, matches `proto`/`saddr`/`daddr`, and—only when `sport` or `dport` filtering is active—checks TCP/UDP/SCTP ports (reusing `fast.ip` when `ihl == 20`, or reading at `pkt + l3_off + ihl` when IP options are present). If the outer IPv4 header does not match and `proto` is `IPPROTO_IPIP` (4) or `IPPROTO_GRE` (47, RFC 2784/2890 C/K/S flags with inner `0x0800`), `match()` checks the inner IPv4 header once.
@@ -357,14 +357,14 @@ Ports are checked only when `sport` or `dport` is non-zero and `proto` is TCP, U
 usage: ./uprobe <proto> <src_addr> <dst_addr> <src_port> <dst_port> <sample_rate> (use 0 as wildcard)
 ```
 
-(`0` is a wildcard for a filter field, and `0` for `sample_rate` keeps every match. All integer fields are strictly validated via `parse_u64()` in `uprobe.h`, rejecting negative, out-of-range, or non-numeric values.)
+(`0` is a wildcard for a filter field, and `0` or `1` for `sample_rate` keeps every match. All integer fields are strictly validated via `parse_u64()` in `uprobe.h`, rejecting negative, out-of-range, or non-numeric values.)
 
 * `proto`: IP protocol number `0..255` (for example `6` = TCP, `17` = UDP, `1` = ICMP)
 * `src_addr` / `dst_addr`: IPv4 dotted-quad, parsed with `inet_pton`, or `0`
 * `src_port` / `dst_port`: decimal `0..65535` converted with `htons`, or `0`
 
 ```c
-struct flow { __u64 sthresh; __be32 saddr; __be32 daddr; __be16 sport; __be16 dport; __u8 proto; __u8 has_filter; };
+struct flow { __u32 sample_rate; __be32 saddr; __be32 daddr; __be16 sport; __be16 dport; __u8 proto; __u8 has_filter; };
 ```
 
 The loader writes the filter into the map with `bpf_map__update_elem(skel->maps.target, ...)` after `uprobe_bpf__load()` and before it attaches the probes. A field set to `0` matches anything. A call is counted and emitted only if every non-zero field matches.
@@ -459,29 +459,33 @@ Things to know when reading these times:
 * The timestamp is taken just before the event is sent, not at the function entry. In `do_uprobe_match` the packet filter runs before it, so that ENTER is slightly late.
 * A zero-syscall event path would need a ring buffer (`BPF_MAP_TYPE_RINGBUF`) instead of the perf buffer. That is not implemented.
 
-### 3.10 Probability sampling
+### 3.10 Deterministic counting-based sampling
 
-**Files:** `uprobe.bpf.c` (field `target.sthresh`, helper `match()`), `uprobe.c` (the sixth argument).
+**Files:** `uprobe.bpf.c` (fields `target.sample_rate`, `st->sample_cnt`, helper `sample_keep()`), `uprobe.c` (the sixth argument).
 
-**How it works.** Sampling is a second gate, after the 5-tuple filter, and it runs only in `do_uprobe_match` (via `match()`). That program is attached to the **first offset** in `funcs.conf` (currently `rte_net_get_ptype`). The other offsets use `do_uprobe`, which does not draw its own sample.
+**How it works.** Sampling is a second gate, after the 5-tuple filter, and it runs only in `do_uprobe_match` (via `match()`). Non-matching packets return before the counter is incremented. The other offsets use `do_uprobe`, which does not advance the sample counter.
 
 `sample_rate` is a decimal integer:
 
 | `sample_rate` | What is kept |
 |---|---|
-| `0` | Every call that passed the filter. `target.sthresh` is left at `0`, and a zero threshold disables the check. |
-| `N` ≥ 1 | About `1/N` of those calls. |
+| `0` or `1` | Every call that passed the filter (`uprobe.c` normalizes `1` to `0` so the eBPF fast path skips the counter completely). |
+| `N` ≥ 2 | Exactly every `N`-th matching packet per CPU (`N`, `2N`, `3N`, ...). |
 
-For `N` ≥ 1 the loader stores `tf.sthresh = UINT32_MAX / sr` directly inside `struct flow` in the lock-free `target` `BPF_MAP_TYPE_ARRAY` (avoiding a separate map lookup on every matched packet):
+The loader stores `tf.sample_rate = sr > 1 ? sr : 0` directly inside `struct flow` in the lock-free `target` `BPF_MAP_TYPE_ARRAY`, and each CPU tracks its own counter in `st->sample_cnt` inside `staging_map` (zero extra map lookups, zero cross-core atomics, zero `%` modulo/division, and no `bpf_get_prandom_u32()`):
 
 ```c
-if (tf->sthresh != 0 && bpf_get_prandom_u32() >= tf->sthresh)
-    return 0;
+static __always_inline int sample_keep(struct thread_stage *st, __u32 sr) {
+    if (sr == 0) return 1;
+    if (++st->sample_cnt < sr) return 0;
+    st->sample_cnt = 0;
+    return 1;
+}
 ```
 
-Under Linux kernel eBPF, `UINT32_MAX / N` divided by 2^32 is just under `1/N`. Note that in **bpftime v0.9.0**, `bpftime_get_prandom_u32()` wraps `(uint32_t)rand()`, which returns 31-bit values in `[0, RAND_MAX]` (`2^31 - 1`), so the observed keep fraction under bpftime v0.9.0 is approximately `2/N` (and `N <= 2` keeps everything). A dropped call returns before the counter update, before `depths` is incremented, and before the ENTER event. Because the other probes emit only while that thread's depth is above zero, the nested calls under a dropped hit are omitted too. A kept hit is counted, opens a depth level, and the probes under it are traced in full. Sampling is one draw per hit of the first function, not one draw per nested event.
+A dropped matching call increments `st->suppressed++` and returns before flushing or updating `counters`, so all nested callees under the dropped filter hit are skipped until `do_uretprobe_match` decrements `st->suppressed--`. A kept `N`-th hit flushes its staged open ancestors into `st->floor`, updates `counters`, and traces the full filter subtree.
 
-Counts, the event trace and the function graph are therefore a sample of the filtered traffic. Multiply a count by `N` for a rough estimate of the full population. The estimate has the usual sampling noise, and it is exact only in expectation.
+Counts, the event trace, and the function graph therefore represent an exact deterministic `1/N` sample per CPU of the filtered traffic.
 
 ---
 
@@ -556,7 +560,7 @@ sudo ./vetap.sh               # after: chmod +x vetap.sh   (or: sudo sh vetap.sh
 
 The script creates two network namespaces, each holding one TAP interface. It (re)creates `ns1`, moves `tap0` into it and gives it `10.1.1.1/24`. It does the same for `ns2` with `tap1` and `10.1.1.3/24`. Both interfaces are brought up. Because the addresses are in separate namespaces, iperf3 traffic from ns1 (10.1.1.1) to ns2 (10.1.1.3) cannot take a kernel shortcut. It leaves through `tap0`, is received by testpmd on port 0, is forwarded by the **io** engine (`pkt_burst_io_forward`) to port 1, and arrives on `tap1` in ns2. Replies take the reverse path. Run the script **after** testpmd has started, because the TAP interfaces only exist while testpmd runs. Run it again after every testpmd restart.
 
-**4. Terminal 2: load the eBPF program through bpftime** (in the project directory). `uprobe` takes exactly six arguments: the filter `proto src_addr dst_addr src_port dst_port` (`0` = wildcard) and a `sample_rate` (`0` = keep every match, `N` = keep about 1/N; section 3.10). It reads `funcs.conf` from the current directory by itself, so **do not pass `funcs.conf` as an argument**: a seventh argument makes `uprobe` print its usage message and exit.
+**4. Terminal 2: load the eBPF program through bpftime** (in the project directory). `uprobe` takes exactly six arguments: the filter `proto src_addr dst_addr src_port dst_port` (`0` = wildcard) and a `sample_rate` (`0` or `1` = keep every match, `N` ≥ 2 = keep every `N`-th match per CPU; section 3.10). It reads `funcs.conf` from the current directory by itself, so **do not pass `funcs.conf` as an argument**: a seventh argument makes `uprobe` print its usage message and exit.
 
 ```bash
 git clone <project-repo-url> bpftime-experiments   # if you do not have the project source yet
@@ -723,7 +727,7 @@ else if (!is_exit) {               // is entry, create edge or increment count
 | `pid not found` | testpmd is not running, or its process name is not `dpdk-testpmd`. Start testpmd **before** `uprobe`. |
 | `bin base not found` | testpmd was not started from `/usr/local/bin/dpdk-testpmd`, for example `./build/app/dpdk-testpmd`. Install it with `meson install` or change `BINARY` in `uprobe.c`. |
 | `usage: ...` right after `bpftime load ./uprobe funcs.conf ...` | `funcs.conf` was passed as an argument. `uprobe` reads it from the current directory; pass only the 5 filter arguments and `sample_rate`. |
-| `failed to pass target flow to eBPF` | The loader could not write the 5-tuple filter and sampling threshold into `target`. Check the libbpf message on stderr. |
+| `failed to pass target flow to eBPF` | The loader could not write the 5-tuple filter and `sample_rate` into `target`. Check the libbpf message on stderr. |
 | `Cannot find device "tap0"` from `vetap.sh` | testpmd is not running (the TAP interfaces exist only while it runs), or `vetap.sh` already moved them into the namespaces. |
 | iperf3 client cannot connect | Forwarding not started (`testpmd> start`), or the namespaces were not recreated after a testpmd restart. Check with `sudo ip netns exec ns1 ping -c 3 10.1.1.3`. |
 | bpftime looks for libraries under `/root/.bpftime` | Run it with `sudo -E` so your `HOME` (and `~/.bpftime`) is kept. |
@@ -755,7 +759,7 @@ else if (!is_exit) {               // is entry, create edge or increment count
 13. **Event payload is limited to 12 bytes.** Payloads of 4, 8 and 12 bytes were tested and work. With 16 bytes, `uprobe` hangs on Ctrl-C under bpftime v0.9.0. The cause is unknown: `bpf_perf_event_output` and bpftime's perf buffer have no size check that explains it. Adding fields to the event (for example the pid) needs this limit to be understood first.
 14. **The UTC offset is fixed when the loader starts.** The two clock reads are separate calls (an error of tens of nanoseconds), and a later step of the wall clock (manual change, NTP step) is not reflected in a trace that was already written.
 15. **Timestamps include probe overhead.** Each event costs about 1 us (section 3.9), and the time is taken when the event is sent, not at the function boundary.
-16. **Sampling is one draw on the first function in `funcs.conf`.** Nested probes are kept or dropped with that draw; they are not sampled on their own. `sample_rate` `0` keeps every match. Under kernel eBPF the kept fraction for `N` ≥ 1 is `(UINT32_MAX / N) / 2^32` (just under `1/N`); under bpftime v0.9.0, `bpftime_get_prandom_u32()` wraps 31-bit `rand()`, yielding roughly `2/N` (section 3.10). Counts are of the sample.
+16. **Sampling is deterministic every-`N`-th per CPU on the first function in `funcs.conf`.** Nested probes are kept or dropped atomically with their parent filter hit. `sample_rate` `0` or `1` keeps every match; `N` ≥ 2 keeps every `N`-th matching packet on each CPU via `st->sample_cnt` (section 3.10). Counts are of the sampled hits.
 
 ---
 
