@@ -5,8 +5,10 @@
 #include <errno.h>
 #include <linux/types.h>
 #include <time.h>
+#include <unistd.h>
 #include "uprobe.h"
 
+#define CONF      "funcs.conf"
 #define MAX_NAME  64
 #define MAX_EDGE  ((FUNC + 1) * FUNC)
 
@@ -115,14 +117,42 @@ void print_graph(struct map *maps, uint8_t mi, struct edge *edges, uint32_t ei) 
 }
 
 int main(int argc, char **argv) {
-    // read mappings from input file
-    if (argc != 2) {
-        fprintf(stderr, "usage: %s <function mappings file>\n", argv[0]);
+    int opt, rel = 0, mode_set = 0;
+    while ((opt = getopt(argc, argv, "ar")) != -1) {
+        switch (opt) {
+        case 'a':
+            if (mode_set && rel) {
+                fprintf(stderr, "cannot specify both -a and -r\n");
+                fprintf(stderr, "usage: %s [-a | -r] [function mappings file]\n", argv[0]);
+                return 1;
+            }
+            rel = 0;
+            mode_set = 1;
+            break;
+        case 'r':
+            if (mode_set && !rel) {
+                fprintf(stderr, "cannot specify both -a and -r\n");
+                fprintf(stderr, "usage: %s [-a | -r] [function mappings file]\n", argv[0]);
+                return 1;
+            }
+            rel = 1;
+            mode_set = 1;
+            break;
+        default:
+            fprintf(stderr, "usage: %s [-a | -r] [function mappings file]\n", argv[0]);
+            return 1;
+        }
+    }
+    if (argc - optind > 1) {
+        fprintf(stderr, "usage: %s [-a | -r] [function mappings file]\n", argv[0]);
         return 1;
     }
+    const char *conf = (optind < argc) ? argv[optind] : CONF;
+
+    // read mappings from input file
     struct map maps[FUNC] = {0};
     struct maplist ml = { .maps = maps, .mi = 0, .max = FUNC };
-    if (parse_conf(argv[1], FUNC, addmap, &ml) < 0)
+    if (parse_conf(conf, FUNC, addmap, &ml) < 0)
         return 1;
     uint8_t mi = ml.mi;
 
@@ -226,15 +256,21 @@ int main(int argc, char **argv) {
             }
         }
 
-        uint64_t utc = ts + off;
-        time_t sec = (time_t)(utc / 1000000000ULL);
-        struct tm tm;
-        char tbuf[32];
-        if (gmtime_r(&sec, &tm)) {
-            strftime(tbuf, sizeof tbuf, "%Y-%m-%dT%H:%M:%S", &tm);
-            printf("[%s.%09"PRIu64"Z] %s %s on cpu=%"PRIu32"\n",
-                tbuf, (uint64_t)(utc % 1000000000ULL),
+        if (rel) {
+            printf("[%5" PRIu64 ".%09" PRIu64 "] %s %s on cpu=%" PRIu32 "\n",
+                (uint64_t)(ts / 1000000000ULL), (uint64_t)(ts % 1000000000ULL),
                 is_exit ? "EXIT " : "ENTER", fname, cpu);
+        } else {
+            uint64_t utc = ts + off;
+            time_t sec = (time_t)(utc / 1000000000ULL);
+            struct tm tm;
+            char tbuf[32];
+            if (gmtime_r(&sec, &tm)) {
+                strftime(tbuf, sizeof tbuf, "%Y-%m-%dT%H:%M:%S", &tm);
+                printf("[%s.%09" PRIu64 "Z] %s %s on cpu=%" PRIu32 "\n",
+                    tbuf, (uint64_t)(utc % 1000000000ULL),
+                    is_exit ? "EXIT " : "ENTER", fname, cpu);
+            }
         }
     }
     if (ferror(fp)) {

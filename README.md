@@ -36,7 +36,7 @@ bpftime-experiments/
 ├── uprobe.bpf.c     # eBPF programs: do_uprobe_match / do_uretprobe_match (wildcard fast path + VLAN/IPv4/IHL/IPIP/GRE/IPv6 filter + inline sampler + ancestor flush/suppress), unified do_uprobe / do_uretprobe (lock-free per-CPU open-ancestor staging + filter-only subtree recording + depth-cap guards), maps
 ├── uprobe.c         # libbpf loader: validates filter args & sample_rate, parses & deduplicates flat funcs.conf (up to FUNC=64 offsets), attaches filter on offs[0] and unified probes on offs[1..], installs sigaction() handlers, polls perf buffer via ctx, writes `revents.bin` and `rcounts.bin`
 ├── uprobe.h         # Shared constants & helpers: filenames (revents.bin, rcounts.bin), MAX_LINE, FUNC (=64), MAX_DEPTH (=1024), MAX_PRE_DEPTH (=16), struct flow (with sample_rate/has_filter) / staged_event / thread_stage, KEY_* macros, parse_u64(), reentrant parse_conf()
-├── post.c           # Post-processor: decodes rcounts.bin/revents.bin into a call-count table, UTC-timestamped ENTER/EXIT trace, and cycle-safe indented function graph (heap-allocated edge table, ferror() checks)
+├── post.c           # Post-processor: decodes rcounts.bin/revents.bin into a call-count table, UTC (`-a`, default) or boot-relative (`-r`) timestamped ENTER/EXIT trace, and cycle-safe indented function graph (defaults to funcs.conf; heap-allocated edge table, ferror() checks)
 ├── funcs.conf       # Input: flat "<function_name> <offset> [<offset> ...]" lines (40 functions, 46 offsets; line 1 is the filter) inside dpdk-testpmd (tracked in git despite *.conf in .gitignore)
 └── .gitignore       # Ignores .output/, uprobe, post, *.txt, *.bin (run outputs) and *.conf
 ```
@@ -77,7 +77,7 @@ The experiments were run in this environment:
 |---|---|
 | `dpdk-testpmd` is installed at **`/usr/local/bin/dpdk-testpmd`**. The path is hard-coded as `BINARY`. | `uprobe.c` |
 | `dpdk-testpmd` is **already running** when `uprobe` starts. The loader runs `pidof dpdk-testpmd` and reads `/proc/<pid>/maps` to find the binary's load base. | `uprobe.c` |
-| `funcs.conf` is in the **current working directory**. | `uprobe.c` (`#define CONF "funcs.conf"`) |
+| `funcs.conf` is in the **current working directory**. | `uprobe.c`, `post.c` (`#define CONF "funcs.conf"`, default when omitted) |
 | `revents.bin` / `rcounts.bin` are written to and read from the **current working directory**. | `uprobe.h`, `uprobe.c`, `post.c` |
 | The bpftime source tree provides `third_party/libbpf`, `third_party/bpftool` and `third_party/vmlinux/<arch>/vmlinux.h`. | `Makefile` (`BPFTROOT`) |
 | Build tools: `clang` (BPF target), `gcc`, `make`, `libelf` and `zlib` (link flags `-lelf -lz`). | `Makefile` |
@@ -229,7 +229,7 @@ All experiments share **one** eBPF object (`uprobe.bpf.c`) and **one** loader (`
 | Retroactive pre-filter tracing (open-ancestor staging) | **Yes** | Lock-free `staging_map` (`BPF_MAP_TYPE_PERCPU_ARRAY`) + automatic loop-wrapper detection in `uprobe.bpf.c` (section 3.8) |
 | Ring buffer | **No.** There is no `BPF_MAP_TYPE_RINGBUF` / `ring_buffer__*` anywhere in the code. | — |
 | Perf buffer | **Yes** | `events` map (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`), `perf_buffer__new/poll` |
-| Event timestamps (UTC, ns resolution) | **Yes** | `bpf_ktime_get_ns()` in `uprobe.bpf.c`, clock header written by `uprobe.c`, converted to UTC by `post.c` (section 3.9) |
+| Event timestamps (UTC or boot-relative, ns resolution) | **Yes** | `bpf_ktime_get_ns()` in `uprobe.bpf.c`, clock header written by `uprobe.c`, formatted by `post.c` (`-a` default UTC, `-r` boot-relative; section 3.9) |
 | Post-processing | **Yes**: counts, event trace, function graph | `post.c` |
 | Scripts | Only the helper `vetap.sh` (namespace setup, listed in section 4.2, not part of the repository) | — |
 
@@ -446,11 +446,11 @@ State transitions:
 
 Every ENTER/EXIT event carries a timestamp taken inside the eBPF program with `bpf_ktime_get_ns()`, right before the event is sent. The value is nanoseconds on the kernel's monotonic clock (time since boot). bpftime reads it in userspace without a system call: a `strace -f -c` of testpmd under load showed no clock-related syscalls. (strace does not show vDSO calls, so this proves that there are no syscalls, not how the time is read.) The converted UTC times were also compared with `date -u` and agree, which confirms the clock is `CLOCK_MONOTONIC`.
 
-A monotonic time is not a calendar time, so `uprobe` writes a 16-byte header at the start of `revents.bin`: `CLOCK_REALTIME` and `CLOCK_MONOTONIC` in ns, read back to back right before the event loop starts. `post` computes `offset = realtime - monotonic` and prints `ts + offset` as UTC with nanosecond precision. The offset is stored in the file, so a trace can be post-processed later, after a reboot, or on another machine.
+A monotonic time is not a calendar time, so `uprobe` writes a 16-byte header at the start of `revents.bin`: `CLOCK_REALTIME` and `CLOCK_MONOTONIC` in ns, read back to back right before the event loop starts. By default (or with `-a`), `post` computes `offset = realtime - monotonic` and prints `ts + offset` as ISO 8601 UTC with nanosecond precision. With `-r`, `post` prints `ts` directly as seconds since last system boot (`[sssss.nnnnnnnnn]`, matching `dmesg`/`/proc/uptime`). Both modes work offline after a reboot or on another machine without changing `revents.bin`.
 
 ```
-[2026-11-13T20:53:22.091394069Z] ENTER rte_pktmbuf_read on cpu=1
-[2026-11-13T20:53:22.091395154Z] EXIT  rte_pktmbuf_read on cpu=1
+[2026-11-13T20:53:22.091394069Z] ENTER rte_pktmbuf_read on cpu=1    # default / -a (UTC)
+[  123.091394069] ENTER rte_pktmbuf_read on cpu=1                   # -r (time since boot)
 ```
 
 Things to know when reading these times:
@@ -681,13 +681,17 @@ Older `revents.*` files (8-byte records, or no 16-byte header) cannot be read by
 ### 5.2 What `post` does
 
 ```bash
-./post <function mappings file>      # normally: ./post funcs.conf
+./post [-a | -r] [function mappings file]
 ```
+
+* **`-a`** (default when omitted): print absolute UTC timestamps (`[YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ]`).
+* **`-r`**: print boot-relative `CLOCK_MONOTONIC` timestamps (`[%5s.%09ns]`, e.g. `[  123.456789012]`). `-a` and `-r` are mutually exclusive.
+* **`[function mappings file]`**: optional; defaults to `funcs.conf` in the current working directory when omitted.
 
 1. **Mapping:** reads `name offset...` lines via `parse_conf()` into up to 64 `(offset, name)` pairs.
 2. **Address decoding:** for every key it computes `is_exit = KEY_IS_EXIT(key)` and `offset = KEY_DECODE_OFF(key, base)`, which removes the ASLR base and entry/exit bit. Unmapped offsets are ignored before updating the shadow stack or graph.
 3. **Call counts:** prints an aligned table (`function | calls`) for every counter whose offset is listed in the mapping file.
-4. **Event trace:** reads the clock header, computes the UTC offset, and prints `[<UTC time>] ENTER name on cpu=N` / `[<UTC time>] EXIT  name on cpu=N` in file order. The time is ISO 8601 UTC with nanoseconds, for example `2026-12-01T21:21:34.565797773Z`.
+4. **Event trace:** reads and validates the 16-byte clock header, then prints either `[<UTC time>] ENTER/EXIT name on cpu=N` (default / `-a`, ISO 8601 UTC with nanoseconds) or `[<boot seconds>.<ns>] ENTER/EXIT name on cpu=N` (`-r`, time since last boot) in file order.
 5. **Function graph:** replays mapped events against a shadow call stack (max depth `MAX_DEPTH` = 1024, max edges `MAX_EDGE = (FUNC + 1) * FUNC` = 4160):
    * on **ENTER**, it records an edge `(caller = top of stack or 0, callee)` and increments the edge's count (bounds-checked against `MAX_EDGE`), then pushes the callee;
    * on **EXIT**, it pops the stack when `st.depth > 0` (orphan EXITs at depth 0 are ignored).
