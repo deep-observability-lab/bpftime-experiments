@@ -148,7 +148,6 @@ static __always_inline int match(struct pt_regs *ctx) {
 
 SEC("uprobe")
 int do_uprobe_match(struct pt_regs *ctx) {
-    save_path(ctx);
     if (!match(ctx)) return 0;
 
     const __u32 zkey = 0;
@@ -163,30 +162,43 @@ int do_uprobe_match(struct pt_regs *ctx) {
         dp = bpf_map_lookup_elem(&depths, &tid);
         if (!dp) return 0;
     }
-    if (*dp >= MAX_DEPTH) return 0;
+    // Still advance past MAX_DEPTH so the matching uretprobe keeps the counter in sync;
+    // only the counter, the event and the caller chain are suppressed above the limit.
+    if (*dp >= MAX_DEPTH) {
+        (*dp)++;
+        return 0;
+    }
 
     (*dp)++; // advance one level deeper, this also enables tracing for later uprobes
 
     const __u32 key = encode_uprobe_key(PT_REGS_IP(ctx), 0);
     inc_counter(key);
     emit_event(ctx, key);
+    // Only calls that passed the filter and the sampler contribute a caller chain, so the
+    // function graph describes the filtered traffic only. The event is emitted before the
+    // frame walk so the ENTER timestamp does not include its cost.
+    save_path(ctx);
     return 0;
 }
 
 SEC("uprobe")
 int do_uprobe(struct pt_regs *ctx) {
-    save_path(ctx);
     __u64 tid = bpf_get_current_pid_tgid();
     __u32 *dp = bpf_map_lookup_elem(&depths, &tid);
     if (!dp) return 0;
 
     __u32 d = *dp;
-    if (d == 0 || d >= MAX_DEPTH) return 0;
+    if (d == 0) return 0; // not inside a kept call of the first function
+    if (d >= MAX_DEPTH) {
+        (*dp)++; // advance anyway so the matching uretprobe keeps the counter in sync
+        return 0;
+    }
     (*dp)++;
 
     const __u32 key = encode_uprobe_key(PT_REGS_IP(ctx), 0);
     inc_counter(key);
     emit_event(ctx, key);
+    save_path(ctx); // caller chain, only for entries that are counted
     return 0;
 }
 
@@ -198,6 +210,8 @@ int do_uretprobe(struct pt_regs *ctx) {
 
     __u32 d = *dp;
     (*dp)--; // retreat one level even if depth somehow exceeded MAX_DEPTH
+    // d is the depth the matching entry left behind, so this suppresses exactly the EXITs
+    // whose ENTER was skipped above the limit.
     if (d > MAX_DEPTH) return 0;
 
     const __u32 key = encode_uprobe_key(PT_REGS_IP(ctx), 1);

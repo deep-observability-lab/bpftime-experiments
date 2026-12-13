@@ -47,16 +47,46 @@ struct graph {
     size_t cap;
 };
 
+/* Grow a dynamic array so that one more element fits. `initial` is used on the first grow.
+ * Returns the array to use (the same pointer when it already had room), NULL on OOM;
+ * *cap is updated on success. */
+static void *dyn_grow(void *items, size_t *cap, size_t len, size_t elem_size, size_t initial) {
+    if (len < *cap)
+        return items;
+    size_t ncap = *cap ? *cap * 2 : initial;
+    void *grown = realloc(items, ncap * elem_size);
+    if (!grown)
+        return NULL;
+    *cap = ncap;
+    return grown;
+}
+
+static FILE *open_dump(const char *path) {
+    FILE *fp = fopen(path, "rb");
+    if (!fp)
+        fprintf(stderr, "failed to open %s: %s\n", path, strerror(errno));
+    return fp;
+}
+
+/* Every dump starts with the testpmd load base as a u64. */
+static int read_base(FILE *fp, const char *path, uint64_t *base) {
+    if (fread(base, sizeof(*base), 1, fp) == 1)
+        return 0;
+    fprintf(stderr, "could not read binary base from %s (empty or truncated)\n", path);
+    return -1;
+}
+
+/* Read one {key, u64 count} record: key_size bytes of key, then the count. */
+static int read_counted_record(FILE *fp, void *key, size_t key_size, uint64_t *count) {
+    return fread(key, key_size, 1, fp) == 1 && fread(count, sizeof(*count), 1, fp) == 1;
+}
+
 static int sym_table_push(struct sym_table *st, uint64_t start, uint64_t size,
                           uint8_t is_filter, const char *name) {
-    if (st->len == st->cap) {
-        size_t ncap = st->cap ? st->cap * 2 : 1024;
-        struct sym *grown = realloc(st->items, ncap * sizeof(*grown));
-        if (!grown)
-            return -1;
-        st->items = grown;
-        st->cap = ncap;
-    }
+    void *grown = dyn_grow(st->items, &st->cap, st->len, sizeof(*st->items), 1024);
+    if (!grown)
+        return -1;
+    st->items = grown;
     struct sym *s = &st->items[st->len++];
     s->start = start;
     s->size = size;
@@ -74,7 +104,6 @@ static int sym_table_load_conf(struct sym_table *st, const char *path) {
 
     char line[MAX_LINE], name[MAX_NAME];
     size_t loaded = 0;
-    uint8_t first_line = 1;
     while (fgets(line, sizeof(line), fp)) {
         line[strcspn(line, "\r\n")] = '\0';
         char *tok = strtok(line, " ");
@@ -82,7 +111,6 @@ static int sym_table_load_conf(struct sym_table *st, const char *path) {
             continue;
         snprintf(name, sizeof(name), "%s", tok);
 
-        size_t line_loaded = 0;
         while ((tok = strtok(NULL, " ")) != NULL) {
             char *endp = NULL;
             errno = 0;
@@ -92,16 +120,14 @@ static int sym_table_load_conf(struct sym_table *st, const char *path) {
                 fclose(fp);
                 return -1;
             }
-            if (sym_table_push(st, (uint64_t)val, 0, first_line, name) != 0) {
+            // Only the very first offset in the file is the filter probe (loader offs[0]).
+            if (sym_table_push(st, (uint64_t)val, 0, (uint8_t)(loaded == 0), name) != 0) {
                 fprintf(stderr, "out of memory loading %s\n", path);
                 fclose(fp);
                 return -1;
             }
-            line_loaded++;
             loaded++;
         }
-        if (line_loaded > 0)
-            first_line = 0;
     }
     fclose(fp);
 
@@ -188,15 +214,21 @@ static int graph_add_edge(struct graph *g, uint64_t caller, uint64_t callee, uin
             return 0;
         }
     }
-    if (g->len == g->cap) {
-        size_t ncap = g->cap ? g->cap * 2 : 64;
-        struct edge *grown = realloc(g->edges, ncap * sizeof(*grown));
-        if (!grown)
-            return -1;
-        g->edges = grown;
-        g->cap = ncap;
-    }
+    void *grown = dyn_grow(g->edges, &g->cap, g->len, sizeof(*g->edges), 64);
+    if (!grown)
+        return -1;
+    g->edges = grown;
     g->edges[g->len++] = (struct edge){ .caller = caller, .callee = callee, .count = count };
+    return 0;
+}
+
+/* A chain of one call is an edge from the synthetic root 0; otherwise one edge per step. */
+static int graph_add_chain(struct graph *g, const uint64_t *chain, size_t clen, uint64_t count) {
+    if (clen == 1)
+        return graph_add_edge(g, 0, chain[0], count);
+    for (size_t i = 0; i + 1 < clen; i++)
+        if (graph_add_edge(g, chain[i], chain[i + 1], count) != 0)
+            return -1;
     return 0;
 }
 
@@ -269,6 +301,10 @@ static void graph_print_node(const struct graph *g, const struct sym_table *st,
 
 static void graph_print(const struct graph *g, const struct sym_table *st) {
     puts("\n----<caller graph>----");
+    if (g->len == 0) {
+        puts("(no caller chains recorded: no packet passed the filter/sampler)");
+        return;
+    }
 
     uint64_t *roots = NULL;
     size_t nr = 0, rcap = 0;
@@ -287,17 +323,13 @@ static void graph_print(const struct graph *g, const struct sym_table *st) {
         if (seen)
             continue;
 
-        if (nr == rcap) {
-            size_t ncap = rcap ? rcap * 2 : 64;
-            uint64_t *grown = realloc(roots, ncap * sizeof(*grown));
-            if (!grown) {
-                fprintf(stderr, "out of memory collecting graph roots\n");
-                free(roots);
-                return;
-            }
-            roots = grown;
-            rcap = ncap;
+        void *grown = dyn_grow(roots, &rcap, nr, sizeof(*roots), 64);
+        if (!grown) {
+            fprintf(stderr, "out of memory collecting graph roots\n");
+            free(roots);
+            return;
         }
+        roots = grown;
         roots[nr++] = id;
     }
 
@@ -318,13 +350,9 @@ static int read_base_fallback(uint64_t *base_out) {
         fprintf(stderr, "failed to open %s or %s to read binary base\n", RSTACK, RCOUF);
         return -1;
     }
-    int ok = fread(base_out, sizeof(*base_out), 1, fp) == 1;
+    int rc = read_base(fp, RCOUF, base_out);
     fclose(fp);
-    if (!ok) {
-        fprintf(stderr, "could not read binary base from %s\n", RCOUF);
-        return -1;
-    }
-    return 0;
+    return rc;
 }
 
 static int load_caller_graph(struct sym_table *st, struct graph *g, uint64_t *base_out, int *has_graph) {
@@ -338,10 +366,10 @@ static int load_caller_graph(struct sym_table *st, struct graph *g, uint64_t *ba
     }
 
     uint64_t base = 0;
-    if (fread(&base, sizeof(base), 1, fp) != 1) {
-        fprintf(stderr, "could not read binary base from %s\n", RSTACK);
+    if (read_base(fp, RSTACK, &base) != 0) {
+        // A truncated/empty dump (killed loader) only loses the graph, not the trace.
         fclose(fp);
-        return -1;
+        return read_base_fallback(base_out);
     }
     *base_out = base;
 
@@ -353,7 +381,7 @@ static int load_caller_graph(struct sym_table *st, struct graph *g, uint64_t *ba
 
     struct path_key pk;
     uint64_t count = 0;
-    while (fread(&pk, sizeof(pk), 1, fp) == 1 && fread(&count, sizeof(count), 1, fp) == 1) {
+    while (read_counted_record(fp, &pk, sizeof(pk), &count)) {
         if (pk.leaf < base)
             continue;
 
@@ -381,20 +409,10 @@ static int load_caller_graph(struct sym_table *st, struct graph *g, uint64_t *ba
         const struct sym *ls = sym_find_containing(st, leaf_off);
         chain[clen++] = ls ? ls->start : leaf_off;
 
-        if (clen == 1) {
-            if (graph_add_edge(g, 0, chain[0], count) != 0) {
-                fprintf(stderr, "out of memory building caller graph\n");
-                fclose(fp);
-                return -1;
-            }
-        } else {
-            for (size_t i = 0; i < clen - 1; i++) {
-                if (graph_add_edge(g, chain[i], chain[i + 1], count) != 0) {
-                    fprintf(stderr, "out of memory building caller graph\n");
-                    fclose(fp);
-                    return -1;
-                }
-            }
+        if (graph_add_chain(g, chain, clen, count) != 0) {
+            fprintf(stderr, "out of memory building caller graph\n");
+            fclose(fp);
+            return -1;
         }
     }
 
@@ -403,12 +421,61 @@ static int load_caller_graph(struct sym_table *st, struct graph *g, uint64_t *ba
     return 0;
 }
 
-static int print_events(const struct sym_table *st, uint64_t base) {
-    FILE *fp = fopen(REVF, "rb");
-    if (!fp) {
-        fprintf(stderr, "failed to open %s: %s\n", REVF, strerror(errno));
+static int print_counts(const struct sym_table *st) {
+    FILE *fp = open_dump(RCOUF);
+    if (!fp)
+        return -1;
+
+    uint64_t base = 0;
+    if (read_base(fp, RCOUF, &base) != 0) {
+        fclose(fp);
         return -1;
     }
+
+    // Load the whole counter map dump (key already decoded to a file offset).
+    struct count { uint32_t off; uint64_t count; } *items = NULL;
+    size_t len = 0, cap = 0;
+    uint32_t key = 0;
+    uint64_t count = 0;
+    while (read_counted_record(fp, &key, sizeof(key), &count)) {
+        void *grown = dyn_grow(items, &cap, len, sizeof(*items), 32);
+        if (!grown) {
+            fprintf(stderr, "out of memory reading %s\n", RCOUF);
+            free(items);
+            fclose(fp);
+            return -1;
+        }
+        items = grown;
+        items[len++] = (struct count){ .off = decode_uprobe_offset(key, base), .count = count };
+    }
+    fclose(fp);
+
+    // Print in funcs.conf order (conf entries are the size == 0 ones), so the table is stable
+    // across runs instead of following hash-map iteration order.
+    puts("----<function call counts>----");
+    printf("%-35s | %s\n", "function", "calls");
+    printf("-----------------------------------------------------\n");
+    for (size_t i = 0; i < st->len; i++) {
+        const struct sym *s = &st->items[i];
+        if (s->size != 0)
+            continue;
+        for (size_t j = 0; j < len; j++) {
+            if (items[j].off == s->start) {
+                printf("%-35s | %" PRIu64 "\n", s->name, items[j].count);
+                break;
+            }
+        }
+    }
+    puts("");
+
+    free(items);
+    return 0;
+}
+
+static int print_events(const struct sym_table *st, uint64_t base) {
+    FILE *fp = open_dump(REVF);
+    if (!fp)
+        return -1;
 
     uint64_t hdr[2];
     if (fread(hdr, sizeof(hdr), 1, fp) != 1) {
@@ -421,25 +488,38 @@ static int print_events(const struct sym_table *st, uint64_t base) {
     puts("----<entry and exit events>----");
     uint32_t key = 0, cpu = 0;
     uint64_t ts = 0;
+    size_t skipped = 0, bad_ts = 0;
     while (fread(&key, sizeof(key), 1, fp) == 1 &&
            fread(&cpu, sizeof(cpu), 1, fp) == 1 &&
            fread(&ts, sizeof(ts), 1, fp) == 1) {
         int is_exit = decode_uprobe_is_exit(key);
         uint32_t off_key = decode_uprobe_offset(key, base);
         const struct sym *s = sym_find_exact(st, (uint64_t)off_key);
-        if (!s)
+        if (!s) {
+            skipped++;
             continue;
+        }
 
         uint64_t utc = (uint64_t)((int64_t)ts + utc_off);
         time_t sec = (time_t)(utc / 1000000000ULL);
         struct tm tm;
         char tbuf[32];
-        gmtime_r(&sec, &tm);
+        if (!gmtime_r(&sec, &tm)) {
+            bad_ts++;
+            continue;
+        }
         strftime(tbuf, sizeof(tbuf), "%Y-%m-%dT%H:%M:%S", &tm);
         printf("[%s.%09" PRIu64 "Z] %s %s on cpu=%" PRIu32 "\n",
                tbuf, (uint64_t)(utc % 1000000000ULL),
                is_exit ? "EXIT " : "ENTER", s->name, cpu);
     }
+
+    if (skipped)
+        fprintf(stderr,
+                "%zu event(s) skipped: their offset is not in the mapping file "
+                "(wrong or missing base?)\n", skipped);
+    if (bad_ts)
+        fprintf(stderr, "%zu event(s) skipped: timestamp out of range\n", bad_ts);
 
     fclose(fp);
     return 0;
@@ -459,6 +539,11 @@ int main(int argc, char **argv) {
         rc = 1;
         goto cleanup;
     }
+
+    // Counts first, so a missing/broken rstacks.bin cannot hide them. A failure here is
+    // reported but does not stop the trace and the graph.
+    if (print_counts(&syms) != 0)
+        rc = 1;
 
     uint64_t base = 0;
     int has_graph = 0;
