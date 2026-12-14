@@ -1,6 +1,7 @@
 .output/
 uprobe
 post
+*.bin
 *.txt
 *.bin
 *.conf

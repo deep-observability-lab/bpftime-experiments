@@ -71,6 +71,13 @@ struct {
     __type(value, struct thread_stage);
 } staging_map SEC(".maps");
 
+struct {
+    __uint(type, BPF_MAP_TYPE_PERCPU_HASH);
+    __uint(max_entries, 1024);
+    __type(key, struct path_key);
+    __type(value, __u64);
+} paths SEC(".maps");
+
 static __always_inline int has_ports(__u8 proto) {
     return proto == IPPROTO_TCP || proto == IPPROTO_UDP || proto == IPPROTO_SCTP;
 }
@@ -210,6 +217,39 @@ static __always_inline int match(struct pt_regs *ctx, struct thread_stage *st) {
     return sample_keep(st, tf->sample_rate);
 }
 
+static __always_inline void save_path(struct pt_regs *ctx) {
+    struct path_key k;
+    __builtin_memset(&k, 0, sizeof(k));
+    k.leaf = PT_REGS_IP(ctx);
+
+    __u64 ra = 0;
+    __u64 sp = PT_REGS_SP(ctx);
+    __u64 fp = PT_REGS_FP(ctx);
+    if (sp != 0 && bpf_probe_read_user(&ra, sizeof(ra), (void *)sp) == 0 && ra != 0) {
+        k.frame[0] = ra;
+        k.nframes = 1;
+
+        for (int i = 1; i < STACK_FRAMES; i++) {
+            __u64 next_fp = 0, next_ra = 0;
+            if (fp == 0)
+                break;
+            if (bpf_probe_read_user(&next_ra, sizeof(next_ra), (void *)(fp + 8)) != 0)
+                break;
+            if (bpf_probe_read_user(&next_fp, sizeof(next_fp), (void *)fp) != 0)
+                break;
+            if (next_ra == 0 || next_fp <= fp)
+                break;
+            k.frame[i] = next_ra;
+            k.nframes = i + 1;
+            fp = next_fp;
+        }
+    }
+
+    __u64 init = 1, *val = bpf_map_lookup_elem(&paths, &k);
+    if (val) (*val)++;
+    else bpf_map_update_elem(&paths, &k, &init, BPF_ANY);
+}
+
 static __always_inline void record(struct pt_regs *ctx, struct thread_stage *st) {
     if (st->floor + st->depth >= MAX_DEPTH) {
         st->depth++;
@@ -223,6 +263,7 @@ static __always_inline void record(struct pt_regs *ctx, struct thread_stage *st)
     else bpf_map_update_elem(&counters, &key, &init, BPF_ANY);
 
     __u64 t = bpf_ktime_get_ns();
+    // Payload MUST remain <= 12 bytes under bpftime v0.9.0 (16 bytes deadlocks SIGINT)
     __u32 ev[3] = { key, (__u32)t, (__u32)(t >> 32) };
     bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, ev, sizeof(ev));
 }
@@ -259,6 +300,8 @@ static __always_inline void flush_stage(struct pt_regs *ctx,
     st->floor     += od;
     st->open_depth = 0;
 }
+
+// --- Mode 1: Call graph probes (open-ancestor staging, zero save_path overhead) ---
 
 SEC("uprobe")
 int do_uprobe_match(struct pt_regs *ctx) {
@@ -344,6 +387,56 @@ int do_uretprobe(struct pt_regs *ctx) {
         st->floor--;
         emit_exit_raw(ctx);
     }
+    return 0;
+}
+
+// --- Mode 2: Stack tracing probes (filtered subtree + frame-pointer walk, no idle staging) ---
+
+SEC("uprobe")
+int do_uprobe_match_stack(struct pt_regs *ctx) {
+    __u32 zkey = 0;
+    struct thread_stage *st = bpf_map_lookup_elem(&staging_map, &zkey);
+    if (!st) return 0;
+
+    if (st->suppressed > 0 || !match(ctx, st)) {
+        st->suppressed++;
+        return 0;
+    }
+
+    if (st->depth >= MAX_DEPTH) {
+        st->depth++;
+        return 0;
+    }
+
+    // Emit ENTER before frame walk so the timestamp excludes walk cost
+    record(ctx, st);
+    save_path(ctx);
+    return 0;
+}
+
+SEC("uprobe")
+int do_uprobe_stack(struct pt_regs *ctx) {
+    __u32 zkey = 0;
+    struct thread_stage *st = bpf_map_lookup_elem(&staging_map, &zkey);
+    if (!st || st->suppressed > 0 || st->depth == 0) return 0;
+
+    if (st->depth >= MAX_DEPTH) {
+        st->depth++;
+        return 0;
+    }
+
+    record(ctx, st);
+    save_path(ctx);
+    return 0;
+}
+
+SEC("uretprobe")
+int do_uretprobe_stack(struct pt_regs *ctx) {
+    __u32 zkey = 0;
+    struct thread_stage *st = bpf_map_lookup_elem(&staging_map, &zkey);
+    if (!st || st->suppressed > 0 || st->depth == 0) return 0;
+
+    emit_exit(ctx, st);
     return 0;
 }
 

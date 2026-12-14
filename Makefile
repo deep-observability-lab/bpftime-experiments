@@ -23,7 +23,7 @@ ARCH ?= $(shell uname -m | sed 's/x86_64/x86/' \
 
 VMLINUX := $(abspath $(BPFTROOT)/third_party/vmlinux/$(ARCH)/vmlinux.h)
 
-INCLUDES := -I$(OUTPUT) -I$(BPFTROOT)/third_party/libbpf/include/uapi -I$(dir $(VMLINUX))
+INCLUDES := -I$(OUTPUT) -I$(abspath $(BPFTROOT)/third_party/libbpf/include/uapi) -I$(dir $(VMLINUX))
 CFLAGS := -g -Wall
 ALL_LDFLAGS := $(LDFLAGS) $(EXTRA_LDFLAGS)
 
@@ -84,7 +84,7 @@ uprobe: $(OUTPUT)/uprobe.o $(LIBBPF_OBJ)
 # Build post
 post: post.c uprobe.h
 	$(call msg,BINARY,$@)
-	$(Q)$(CC) $(CFLAGS) $< -o $@
+	$(Q)$(CC) $(CFLAGS) $< -o $@ -lelf
 
 clean:
 	$(call msg,CLEAN)

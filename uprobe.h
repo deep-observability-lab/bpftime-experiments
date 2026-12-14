@@ -13,15 +13,29 @@
 
 #define REVF          "revents.bin"
 #define RCOUF         "rcounts.bin"
+#define RSTACK        "rstacks.bin"
 #define MAX_LINE      1024
 #define FUNC          64
 #define MAX_DEPTH     1024
 #define MAX_PRE_DEPTH 16
+#define STACK_FRAMES  32
 
 // added LSB specifies entry (0) or exit (1)
 #define KEY_ENCODE(ip, is_exit)   ((__u32)((((ip) << 1) | ((is_exit) & 1U))))
 #define KEY_IS_EXIT(key)          ((key) & 1U)
 #define KEY_DECODE_OFF(key, base) (((key) - (__u32)((base) << 1)) >> 1)
+
+enum trace_mode {
+    MODE_CALLGRAPH = 0,
+    MODE_STACK     = 1,
+};
+
+struct path_key {
+    __u64 leaf;
+    __u32 nframes;
+    __u32 pad;
+    __u64 frame[STACK_FRAMES];
+};
 
 struct flow {
     __u32  sample_rate;
@@ -31,6 +45,7 @@ struct flow {
     __be16 dport;
     __u8   proto;
     __u8   has_filter;
+    __u8   mode;
 };
 
 struct staged_event {
