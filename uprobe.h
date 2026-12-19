@@ -14,21 +14,25 @@
 #define REVF          "revents.bin"
 #define RCOUF         "rcounts.bin"
 #define RSTACK        "rstacks.bin"
+#define CONF          "funcs.conf"
+#ifndef BINARY
+#define BINARY        "/usr/local/bin/dpdk-testpmd"
+#endif
 #define MAX_LINE      1024
 #define FUNC          64
 #define MAX_DEPTH     1024
 #define MAX_PRE_DEPTH 16
 #define STACK_FRAMES  32
 
-// added LSB specifies entry (0) or exit (1)
+// Feature bitmask shared between uprobe.c and uprobe.bpf.c
+#define FEAT_COUNTS    (1U << 0) // rcounts.bin: per-function call counts
+#define FEAT_CALLGRAPH (1U << 1) // revents.bin: ENTER/EXIT events + shadow-stack call graph
+#define FEAT_STACK     (1U << 2) // rstacks.bin: frame-pointer stack trace
+
+// Added LSB specifies entry (0) or exit (1)
 #define KEY_ENCODE(ip, is_exit)   ((__u32)((((ip) << 1) | ((is_exit) & 1U))))
 #define KEY_IS_EXIT(key)          ((key) & 1U)
 #define KEY_DECODE_OFF(key, base) (((key) - (__u32)((base) << 1)) >> 1)
-
-enum trace_mode {
-    MODE_CALLGRAPH = 0,
-    MODE_STACK     = 1,
-};
 
 struct path_key {
     __u64 leaf;
@@ -45,7 +49,7 @@ struct flow {
     __be16 dport;
     __u8   proto;
     __u8   has_filter;
-    __u8   mode;
+    __u8   features;
 };
 
 struct staged_event {
@@ -91,8 +95,7 @@ static inline int parse_conf(const char *path, size_t max_entries,
         line[strcspn(line, "\r\n")] = '\0';
         name = strtok_r(line, " \t", &saveptr);
         if (!name || name[0] == '#') continue;
-        tok = strtok_r(NULL, " \t", &saveptr);
-        while (tok) {
+        for (tok = strtok_r(NULL, " \t", &saveptr); tok; tok = strtok_r(NULL, " \t", &saveptr)) {
             uint64_t off;
             if (parse_u64(tok, 0, SIZE_MAX, &off) != 0) {
                 fprintf(stderr, "invalid offset '%s' in %s\n", tok, path);
@@ -104,15 +107,11 @@ static inline int parse_conf(const char *path, size_t max_entries,
                 fclose(fp);
                 return -1;
             }
-            if (rc == 0) {
-                count++;
-                if (count > max_entries) {
-                    fprintf(stderr, "too many offsets in %s (max %zu)\n", path, max_entries);
-                    fclose(fp);
-                    return -1;
-                }
+            if (rc == 0 && ++count > max_entries) {
+                fprintf(stderr, "too many offsets in %s (max %zu)\n", path, max_entries);
+                fclose(fp);
+                return -1;
             }
-            tok = strtok_r(NULL, " \t", &saveptr);
         }
     }
     fclose(fp);

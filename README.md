@@ -2,16 +2,16 @@
 
 This project uses **[bpftime](https://github.com/eunomia-bpf/bpftime)**, a userspace eBPF runtime, to instrument the DPDK test application **`dpdk-testpmd`** while it forwards packets. A libbpf-based loader attaches a **uprobe** and a **uretprobe** to a list of function offsets in the `dpdk-testpmd` binary. The eBPF programs then:
 
-* **count calls** per probed address in a per-CPU hash map,
-* **read packet headers** (Ethernet, optional 802.1Q/802.1ad VLAN tags, IPv4 with variable `IHL`, IPIP/GRE inner IPv4, IPv6 `nexthdr`, and TCP/UDP/SCTP ports, plus a zero-read wildcard fast path when all filter fields are `0`) from the `struct rte_mbuf` passed as the first argument to the first offset (`offs[0]`),
-* **trace conditionally**: only flows whose packet matches a user-supplied 5-tuple filter are counted and reported,
-* **choose between two tracing modes (`-m callgraph` default, or `-m stack`):**
-  * **Call graph mode (`-m callgraph`, default):** active pre-filter caller frames open before the filter hook (such as `start_pkt_forward_on_core` → `run_pkt_fwd_on_lcore` → `pkt_burst_io_forward` → `common_fwd_stream_receive` → `rte_eth_rx_burst` → `pmd_rx_burst`) are staged per CPU in a lock-free `BPF_MAP_TYPE_PERCPU_ARRAY` with their original timestamps via one unified probe pair, flushed retroactively into `floor` on a kept match so only the filter (`offs[0]`) and its descendants are recorded, and popped in O(1) without timestamping on idle exits or mismatches (zero `save_path()` overhead).
-  * **Stack tracing mode (`-m stack`):** skips idle-poll pre-filter staging completely and walks frame pointers (`save_path()`, up to `STACK_FRAMES = 32` frames) on every matched filter entry and its nested callees, aggregating unique caller chains into a `paths` per-CPU hash map dumped to `rstacks.bin` and symbolized via `libelf` into `----<caller graph>----` in `post`.
-* **sample** those matches deterministically: a `sample_rate` of `N` keeps every `N`-th matching filter hit (`0` or `1` keeps every match) via a per-CPU counter (`st->sample_cnt`), and a kept hit enables nested tracing under the filter subtree,
-* **stream entry/exit events** to userspace through a **perf event buffer** (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`).
+* **count calls** per probed address in a per-CPU hash map (`-c` / `-C`, enabled by default),
+* **read packet headers** (Ethernet + IPv4 + TCP/UDP with `mbuf->data_len` bounds checks, plus a zero-read wildcard fast path when all filter fields are `0`) from the `struct rte_mbuf` passed as the first argument to the first offset (`offs[0]`),
+* **trace conditionally**: only flows whose packet matches an optional user-supplied 5-tuple filter (`-p`, `-s`, `-d`, `-S`, `-D`) are counted and reported,
+* **independently toggle three tracing features** via CLI flags (`./uprobe` with zero arguments runs with call counts + call graph ON, stack trace OFF, no filter, no sampling, and `funcs.conf`):
+  * **Call counts (`-c` / `-C`, default ON):** per-CPU hit counts dumped to `rcounts.bin` → `----<function call counts>----`.
+  * **Call graph & events (`-g` / `-G`, default ON):** active pre-filter caller frames open before the filter hook (such as `start_pkt_forward_on_core` → `run_pkt_fwd_on_lcore` → `pkt_burst_io_forward` → `common_fwd_stream_receive` → `rte_eth_rx_burst` → `pmd_rx_burst`) are staged per CPU in a lock-free `BPF_MAP_TYPE_PERCPU_ARRAY`, flushed retroactively into `floor` on a kept match, and streamed through a perf event buffer to `revents.bin` → `----<entry and exit events>----` and `----<call graph>----`.
+  * **Stack trace (`-t` / `-T`, default OFF):** walks frame pointers (`save_path()`, up to `STACK_FRAMES = 32` frames) on every matched filter entry and its nested callees, aggregating unique caller chains into a `paths` per-CPU hash map dumped to `rstacks.bin` and symbolized via `libelf` into `----<stack trace>----` in `post`.
+* **sample** those matches deterministically (`-r <rate>`): a `sample_rate` of `N` keeps every `N`-th matching filter hit (`0` or `1` keeps every match) via a per-CPU counter (`st->sample_cnt`), and a kept hit enables nested tracing under the filter subtree.
 
-The loader writes the raw results to binary files (`revents.bin`, `rcounts.bin`, and `rstacks.bin` in `-m stack` mode). A separate **post-processing tool** (`post`, linked with `-lelf`) turns them into per-function call counts, an ENTER/EXIT event trace, a shadow-stack `----<function graph>----`, and/or an ELF-symbolized `----<caller graph>----`.
+The loader writes the raw results to self-contained binary files (`rcounts.bin`, `revents.bin`, and `rstacks.bin`, each prefixed with the target's ASLR load `base`). A separate **post-processing tool** (`post`, linked with `-lelf`) turns whichever files are present (or explicitly selected with `-c`, `-g`, `-t`) into per-function call counts, an ENTER/EXIT event trace, a shadow-stack `----<call graph>----`, and/or an ELF-symbolized `----<stack trace>----`.
 
 **Why userspace eBPF?** DPDK bypasses the kernel network stack and runs in busy-polling userspace threads. Kernel uprobes cost a trap into the kernel on every hit, which is expensive on a hot packet path. bpftime runs the same libbpf/clang-built eBPF programs inside the target process by rewriting its binary, so the probe overhead is lower and the toolchain stays the same.
 
@@ -35,10 +35,10 @@ The loader writes the raw results to binary files (`revents.bin`, `rcounts.bin`,
 bpftime-experiments/
 ├── README.md        # Description of the project (Current file) 
 ├── Makefile         # Builds libbpf, bpftool, the eBPF object, the skeleton, `uprobe` and `post` (set BPFTROOT via env or CLI)
-├── uprobe.bpf.c     # eBPF programs: call-graph probes (do_uprobe_match / do_uretprobe_match / do_uprobe / do_uretprobe), stack-tracing probes (do_uprobe_match_stack / do_uprobe_stack / do_uretprobe_stack + save_path() / paths map), coalesced packet filter + deterministic sampler, maps
-├── uprobe.c         # libbpf loader: parses optional -m callgraph|stack + 6 filter/sample args, parses & deduplicates flat funcs.conf (up to FUNC=64 offsets), attaches mode-specific probes, installs sigaction() handlers, polls perf buffer, writes revents.bin, rcounts.bin, and (in stack mode) rstacks.bin
-├── uprobe.h         # Shared constants & helpers: filenames (revents.bin, rcounts.bin, rstacks.bin), MAX_LINE, FUNC (=64), MAX_DEPTH (=1024), MAX_PRE_DEPTH (=16), STACK_FRAMES (=32), enum trace_mode, struct path_key / flow / staged_event / thread_stage, KEY_* macros, parse_u64(), reentrant parse_conf()
-├── post.c           # Post-processor (linked with -lelf): decodes rcounts.bin, revents.bin, and rstacks.bin into call counts, UTC (-a, default) or boot-relative (-r) ENTER/EXIT trace, shadow-stack function graph, and ELF-symbolized caller graph (auto-detects or takes -m callgraph|stack; defaults to funcs.conf)
+├── uprobe.bpf.c     # eBPF programs: unified 4 probes (do_uprobe_match / do_uretprobe_match / do_uprobe / do_uretprobe), feature-gated counters / events / save_path(), simple Ethernet+IPv4+TCP/UDP filter, deterministic sampler, per-CPU staging_map (with commented-out tid-keyed alternative)
+├── uprobe.c         # libbpf loader: zero-arg friendly getopt() CLI (-c/-C, -g/-G, -t/-T, -p/-s/-d/-S/-D/-r/-f), parses & deduplicates flat funcs.conf (up to FUNC=64 offsets), attaches probes, installs sigaction() handlers, polls perf buffer (when -g enabled), writes enabled .bin files (each with binary base)
+├── uprobe.h         # Shared constants & helpers: filenames (revents.bin, rcounts.bin, rstacks.bin), BINARY, CONF, MAX_LINE, FUNC (=64), MAX_DEPTH (=1024), MAX_PRE_DEPTH (=16), STACK_FRAMES (=32), FEAT_* bitmask, struct path_key / flow / staged_event / thread_stage, KEY_* macros, parse_u64(), reentrant parse_conf()
+├── post.c           # Post-processor (linked with -lelf): decodes rcounts.bin, revents.bin, and rstacks.bin into call counts, UTC (-a, default) or boot-relative (-r) ENTER/EXIT trace, shadow-stack ----<call graph>----, and ELF-symbolized ----<stack trace>---- (auto-detects or takes -c/-g/-t; defaults to funcs.conf)
 ├── gen_funcs.sh     # Static funcs.conf generator: extracts ELF FUNC symbols (VirtAddr->file offset via PT_LOAD), traces direct calls per CU via objdump -d, classifies struct rte_mbuf * 1st-arg filter candidates via DWARF (pyelftools), and enforces the 64-offset cap
 ├── funcs.conf       # Input: flat "<function_name> <offset> [<offset> ...]" lines (40 functions, 46 offsets; line 1 is the filter) inside dpdk-testpmd (tracked in git despite *.conf in .gitignore)
 └── .gitignore       # Ignores .output/, uprobe, post, *.txt, *.bin (run outputs) and *.conf
@@ -50,9 +50,9 @@ Generated at build/run time (not in the repository):
 .output/               # Build directory: libbpf.a, bpftool, uprobe.bpf.o, uprobe.skel.h, uprobe.o
 uprobe                 # Loader binary
 post                   # Post-processing binary
-revents.bin            # Binary event stream, written by uprobe
-rcounts.bin            # Binary base address + per-address counts, written by uprobe
-rstacks.bin            # Binary base address + frame-pointer caller chains, written by uprobe -m stack
+revents.bin            # Binary base + clock header + event stream, written by uprobe (-g, default ON)
+rcounts.bin            # Binary base + per-address counts, written by uprobe (-c, default ON)
+rstacks.bin            # Binary base + frame-pointer caller chains, written by uprobe (-t, default OFF)
 ```
 ---
 
@@ -79,10 +79,10 @@ The experiments were run in this environment:
 
 | Assumption | Where |
 |---|---|
-| `dpdk-testpmd` is installed at **`/usr/local/bin/dpdk-testpmd`**. The path is hard-coded as `BINARY`. | `uprobe.c` |
+| `dpdk-testpmd` is installed at **`/usr/local/bin/dpdk-testpmd`**. The path is hard-coded as `BINARY`. | `uprobe.h` |
 | `dpdk-testpmd` is **already running** when `uprobe` starts. The loader runs `pidof dpdk-testpmd` and reads `/proc/<pid>/maps` to find the binary's load base. | `uprobe.c` |
-| `funcs.conf` is in the **current working directory**. | `uprobe.c`, `post.c` (`#define CONF "funcs.conf"`, default when omitted) |
-| `revents.bin` / `rcounts.bin` are written to and read from the **current working directory**. | `uprobe.h`, `uprobe.c`, `post.c` |
+| `funcs.conf` is in the **current working directory** (or supplied via `-f` on `uprobe` / positional arg on `post`). | `uprobe.h`, `uprobe.c`, `post.c` |
+| `revents.bin` / `rcounts.bin` / `rstacks.bin` are written to and read from the **current working directory**. | `uprobe.h`, `uprobe.c`, `post.c` |
 | The bpftime source tree provides `third_party/libbpf`, `third_party/bpftool` and `third_party/vmlinux/<arch>/vmlinux.h`. | `Makefile` (`BPFTROOT`) |
 | Build tools: `clang` (BPF target), `gcc`, `make`, `libelf` and `zlib` (link flags `-lelf -lz`). | `Makefile` |
 | The offsets in `funcs.conf` belong to the exact `dpdk-testpmd` binary in use. They must be regenerated after every rebuild (see [3.1.1](#311-generating-funcsconf-offsets)). | `funcs.conf` |
@@ -225,17 +225,17 @@ All experiments share **one** eBPF object (`uprobe.bpf.c`) and **one** loader (`
 
 | Feature | Present? | Where |
 |---|---|---|
-| Counting function calls | **Yes** | `counters` map in `uprobe.bpf.c`, dumped by `uprobe.c`, printed by `post.c` |
-| Packet (header) tracing | **Yes** Headers are parsed and used for filtering| `uprobe.bpf.c` |
-| Conditional tracing | **Yes**, a 5-tuple filter with `0` as a wildcard | `target` map + CLI args of `uprobe` |
-| Deterministic sampling | **Yes**, keep every `N`-th match of the first probed function (`0` or `1` keeps all) | `target.sample_rate` + per-CPU `st->sample_cnt` + `sample_rate` argument of `uprobe` (section 3.10) |
-| uprobe / uretprobe attachment | **Yes** | `do_uprobe_match`/`do_uretprobe_match` (offs[0]), unified `do_uprobe`/`do_uretprobe` (offs[1..]) via `bpf_program__attach_uprobe()` |
-| Retroactive pre-filter tracing (call graph mode) | **Yes** (`-m callgraph`, default) | Lock-free `staging_map` (`BPF_MAP_TYPE_PERCPU_ARRAY`) + filter-only subtree isolation in `uprobe.bpf.c` (section 3.8) |
-| Frame-pointer stack tracing (caller graph mode) | **Yes** (`-m stack`) | `save_path()` + `paths` per-CPU hash map (`uprobe.bpf.c`) → `rstacks.bin` (`uprobe.c`) → `libelf` `----<caller graph>----` (`post.c`) |
+| Counting function calls | **Yes** (`-c`/`-C`, default ON) | `counters` map in `uprobe.bpf.c`, dumped to `rcounts.bin` by `uprobe.c`, printed by `post.c` |
+| Packet (header) tracing | **Yes** (Ethernet + IPv4 + TCP/UDP) | `match()` in `uprobe.bpf.c` |
+| Conditional tracing | **Yes**, optional 5-tuple filter (`-p/-s/-d/-S/-D`, `0` = wildcard) | `target` map + CLI flags of `uprobe` |
+| Deterministic sampling | **Yes**, keep every `N`-th match (`-r <rate>`, `0` or `1` keeps all) | `target.sample_rate` + per-CPU `st->sample_cnt` (section 3.10) |
+| uprobe / uretprobe attachment | **Yes** | `do_uprobe_match`/`do_uretprobe_match` (`offs[0]`), unified `do_uprobe`/`do_uretprobe` (`offs[1..]`) via `attach_pair()` |
+| Call graph & retroactive pre-filter staging | **Yes** (`-g`/`-G`, default ON) | Lock-free `staging_map` (`BPF_MAP_TYPE_PERCPU_ARRAY`) + filter-only subtree isolation in `uprobe.bpf.c` → `revents.bin` → `----<call graph>----` (section 3.8) |
+| Frame-pointer stack trace | **Yes** (`-t`/`-T`, default OFF) | `save_path()` + `paths` per-CPU hash map (`uprobe.bpf.c`) → `rstacks.bin` (`uprobe.c`) → `libelf` `----<stack trace>----` (`post.c`) |
 | Ring buffer | **No.** There is no `BPF_MAP_TYPE_RINGBUF` / `ring_buffer__*` anywhere in the code. | — |
-| Perf buffer | **Yes** | `events` map (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`), `perf_buffer__new/poll` |
-| Event timestamps (UTC or boot-relative, ns resolution) | **Yes** | `bpf_ktime_get_ns()` in `uprobe.bpf.c`, clock header written by `uprobe.c`, formatted by `post.c` (`-a` default UTC, `-r` boot-relative; section 3.9) |
-| Post-processing | **Yes**: counts, event trace, function graph | `post.c` |
+| Perf buffer | **Yes** (used when `-g` is enabled) | `events` map (`BPF_MAP_TYPE_PERF_EVENT_ARRAY`), `perf_buffer__new/poll` |
+| Event timestamps (UTC or boot-relative, ns resolution) | **Yes** | `bpf_ktime_get_ns()` in `uprobe.bpf.c`, 24-byte `{ base, rt, mt }` header written by `uprobe.c`, formatted by `post.c` (`-a` default UTC, `-r` boot-relative; section 3.9) |
+| Post-processing | **Yes**: counts, event trace, `----<call graph>----`, `----<stack trace>----` | `post.c` |
 | Scripts | Only the helper `vetap.sh` (namespace setup, listed in section 4.2, not part of the repository) | — |
 
 ### 3.1 Function selection: `funcs.conf`
@@ -257,8 +257,8 @@ pkt_burst_io_forward 0x23b96f
 The current file lists 40 functions and 46 offsets (covering the full `dpdk-testpmd` worker forwarding loop and main CLI startup/flush call graph). Both programs read it through the shared `parse_conf()` helper in `uprobe.h`:
 
 * `uprobe` attaches a uprobe + uretprobe pair to each unique offset (up to 64 offsets, `FUNC`, matching `counters` and `post`; duplicate offsets emit a warning and are skipped, and configs exceeding `FUNC` fail explicitly rather than truncating silently):
-  * **First offset (`offs[0]`, currently `rte_net_get_ptype`):** receives `do_uprobe_match` / `do_uretprobe_match`, which inspects `PT_REGS_PARM1` as `struct rte_mbuf *`, fast-paths wildcard filters (`0 0 0 0 0`) with zero packet reads or parses Ethernet/VLAN/IPv4 (variable `IHL`, IPIP/GRE inner fallback)/IPv6 headers and inline sampling, flushes staged open ancestors directly into `st->floor` on a kept match, and increments `suppressed` on mismatch/drop.
-  * **All other offsets (`offs[1..]`):** receive the unified `do_uprobe` / `do_uretprobe` pair, which speculatively stages open ancestor frames in `stack[]` while `st->depth == 0` (popping in O(1) without timestamping on idle exits, and tracking `pre_overflow` above `MAX_PRE_DEPTH`), records directly while inside the filter subtree (`st->depth > 0`), and emits balanced EXITs for flushed ancestors via `st->floor--` once they unwind.
+  * **First offset (`offs[0]`, currently `rte_net_get_ptype`):** receives `do_uprobe_match` / `do_uretprobe_match`, which inspects `PT_REGS_PARM1` as `struct rte_mbuf *`, fast-paths wildcard filters (`!tf->has_filter`) with zero packet reads or parses Ethernet + IPv4 + TCP/UDP headers with `mbuf->data_len` bounds checks and inline sampling, flushes staged open ancestors directly into `st->floor` on a kept match (when `FEAT_CALLGRAPH` is enabled), and increments `suppressed` on mismatch/drop.
+  * **All other offsets (`offs[1..]`):** receive the unified `do_uprobe` / `do_uretprobe` pair, which speculatively stages open ancestor frames in `stack[]` while `st->depth == 0` (only when `FEAT_CALLGRAPH` is enabled; skipped immediately otherwise), records enabled features (`FEAT_COUNTS`, `FEAT_CALLGRAPH`, `FEAT_STACK`) while inside the filter subtree (`st->depth > 0`), and emits balanced EXITs for flushed ancestors via `st->floor--` once they unwind.
 * `post` reads **name ↔ offset pairs** to turn addresses back into names (up to 64 unique pairs, `FUNC`).
 
 > The offsets are specific to one build of `dpdk-testpmd`. Regenerate them for your own binary as described below.
@@ -342,46 +342,59 @@ When the loader exits (Ctrl-C / SIGTERM), `uprobe.c` iterates the map with `bpf_
 
 **Hook:** `do_uprobe_match`, attached **only to the first offset** (`offs[0]`) in `funcs.conf`. Its **first function argument** (`PT_REGS_PARM1(ctx)`) is treated as a `struct rte_mbuf *`. Subsequent offsets use `do_uprobe` and do **not** read `PT_REGS_PARM1(ctx)`.
 
-**How it works.** When all 5 filter fields are `0` (`!tf->has_filter`), `match()` returns immediately (after checking `mbuf != NULL` and `sample_keep()`) with **zero `bpf_probe_read_user()` calls**, matching all packet types (ARP, VLAN/QinQ, IPv4, IPv6, GRE, IPIP, ICMP, short frames). When any filter field is non-zero, `match()` reads the mbuf header (`buf_addr` at offset 0, `data_off` at offset 16, and `data_len` at offset 40) in one 42-byte `bpf_probe_read_user` (`struct mbuf_hdr`), bounds-checks `data_len >= 34`, and reads `pkt + 12` into `struct eth_ipv4_fast` (26 bytes) for the untagged IPv4 fast path (2 helper calls total):
-
-* **802.1Q (`0x8100`) / 802.1ad QinQ (`0x88a8`):** peels up to two 4-byte VLAN tags before inspecting the encapsulated L3 header.
-* **IPv4 (`0x0800`):** validates `version == 4` and variable header length `ihl = (ver_ihl & 0x0f) * 4` (`>= 20`), checks `data_len` bounds, matches `proto`/`saddr`/`daddr`, and—only when `sport` or `dport` filtering is active—checks TCP/UDP/SCTP ports (reusing `fast.ip` when `ihl == 20`, or reading at `pkt + l3_off + ihl` when IP options are present). If the outer IPv4 header does not match and `proto` is `IPPROTO_IPIP` (4) or `IPPROTO_GRE` (47, RFC 2784/2890 C/K/S flags with inner `0x0800`), `match()` checks the inner IPv4 header once.
-* **IPv6 (`0x86dd`):** when no IPv4 addresses are specified (`saddr == 0 && daddr == 0`), matches `nexthdr` (`proto`) and optional TCP/UDP/SCTP ports at offset `l3_off + 40`.
+**How it works.** When all 5 filter fields are `0` (`!tf->has_filter`, the default), `match()` returns immediately (after checking `mbuf != NULL` and `sample_keep()`) with **zero `bpf_probe_read_user()` calls**, matching all packets. When any filter field is non-zero, `match()` reads the mbuf prefix (`struct mbuf_hdr`: `buf_addr` at offset 0, `data_off` at offset 16, `data_len` at offset 40), bounds-checks `mh.data_len >= 34` (14-byte Ethernet + 20-byte IPv4), verifies `ethertype == NORD_ETH_P_IP` (`0x0008`) and IPv4 `version == 4`, and compares `proto`, `saddr`, and `daddr` against `target`. Only when `sport` or `dport` filtering is non-zero does it require `proto == IPPROTO_TCP || proto == IPPROTO_UDP`, bounds-check `mh.data_len >= 38`, and compare `sport`/`dport` at offsets 34 and 36.
 
 ```c
 struct mbuf_hdr mh;
 if (bpf_probe_read_user(&mh, sizeof(mh), mbuf) != 0 || !mh.buf_addr)
     return 0;
-if (mh.data_len < 34) return 0;
+if (mh.data_len < 34) return 0; // Ethernet (14) + IPv4 (20)
 
-struct eth_ipv4_fast fast;
-if (bpf_probe_read_user(&fast, sizeof(fast), mh.buf_addr + mh.data_off + ETHERTYPE_OFFSET) != 0)
-    return 0;
+__u8 *pkt = mh.buf_addr + mh.data_off;
 ```
 
-Ports are checked only when `sport` or `dport` is non-zero and `proto` is TCP, UDP, or SCTP; non-port protocols (such as ICMP, GRE, IPIP, ESP) pass cleanly when port filters are `0` and are rejected when a non-zero port filter is configured.
+Non-TCP/UDP IPv4 protocols (such as ICMP) pass cleanly when port filters are `0`, and are rejected when a non-zero `-S` or `-D` port filter is configured.
 
-### 3.4 Experiment: conditional tracing (5-tuple filter)
+### 3.4 Experiment: conditional tracing (5-tuple filter) & feature toggles
 
-**Files:** `uprobe.bpf.c` (map `target`), `uprobe.c` (command-line arguments).
+**Files:** `uprobe.bpf.c` (map `target`), `uprobe.c` (`getopt()` CLI).
 
-**How it works.** The loader takes exactly six validated arguments. The first five are the filter, stored in a one-entry array map named `target`. The sixth is `sample_rate` (section 3.10):
+**How it works.** `./uprobe` works with **zero arguments** (defaults: call counts + call graph ON, stack trace OFF, all filter fields `0` = wildcard, `sample_rate = 0` = keep all, mapping file `funcs.conf`). All features, filter fields, sampling rate, and mapping file are configured via `getopt()` flags:
 
+```text
+usage: ./uprobe [options]
+Feature toggles (default: counts + call graph ON, stack trace OFF):
+  -c / -C          enable / disable call counts (rcounts.bin)
+  -g / -G          enable / disable call graph & events (revents.bin)
+  -t / -T          enable / disable stack trace (rstacks.bin)
+Packet filter & sampling (default: 0 = wildcard / no sampling):
+  -p <proto>       IPv4 protocol number (0..255, e.g. 1=ICMP, 6=TCP, 17=UDP)
+  -s <src_ip>      source IPv4 address (or 0)
+  -d <dst_ip>      destination IPv4 address (or 0)
+  -S <src_port>    source TCP/UDP port (0..65535)
+  -D <dst_port>    destination TCP/UDP port (0..65535)
+  -r <rate>        sample every N-th match (0 or 1 = keep all)
+Other:
+  -f <file>        function mappings file (default: funcs.conf)
+  -h               show this help message
 ```
-usage: ./uprobe [-m callgraph|stack] <proto> <src_addr> <dst_addr> <src_port> <dst_port> <sample_rate> (use 0 as wildcard)
-```
 
-(`-m` selects the tracing mode: `callgraph` [default] or `stack`. `0` is a wildcard for a filter field, and `0` or `1` for `sample_rate` keeps every match. All integer fields are strictly validated via `parse_u64()` in `uprobe.h`, rejecting negative, out-of-range, or non-numeric values.)
-
-* `proto`: IP protocol number `0..255` (for example `6` = TCP, `17` = UDP, `1` = ICMP)
-* `src_addr` / `dst_addr`: IPv4 dotted-quad, parsed with `inet_pton`, or `0`
-* `src_port` / `dst_port`: decimal `0..65535` converted with `htons`, or `0`
+All numeric arguments are strictly validated via `parse_u64()` in `uprobe.h`. The loader writes the configuration into the 1-entry `target` array map:
 
 ```c
-struct flow { __u32 sample_rate; __be32 saddr; __be32 daddr; __be16 sport; __be16 dport; __u8 proto; __u8 has_filter; __u8 mode; };
+struct flow {
+    __u32  sample_rate;
+    __be32 saddr;
+    __be32 daddr;
+    __be16 sport;
+    __be16 dport;
+    __u8   proto;
+    __u8   has_filter;
+    __u8   features;   // FEAT_COUNTS | FEAT_CALLGRAPH | FEAT_STACK
+};
 ```
 
-The loader writes the filter into the map with `bpf_map__update_elem(skel->maps.target, ...)` after `uprobe_bpf__load()` and before it attaches the probes. A field set to `0` matches anything. A call is counted and emitted only if every non-zero field matches.
+Disabled features do not execute their BPF paths (`inc_counter()`, `emit_event()`/`staging_map` staging, or `save_path()`), and `uprobe` removes any stale `.bin` files belonging to disabled features before starting so `./post` auto-detect always matches the latest run.
 
 ### 3.5 Experiment: uprobe / uretprobe attachment
 
@@ -424,15 +437,15 @@ bpf_perf_event_output(ctx, &events, BPF_F_CURRENT_CPU, ev, sizeof(ev));
 * Each event payload is **12 bytes**: the `u32` key followed by the 64-bit timestamp (low half, then high half). `handle_event` appends **16 bytes per event** to `revents.bin`: `u32 key`, `u32 cpu`, `u64 ts`.
 * The payload must not grow beyond 12 bytes: under bpftime v0.9.0 a 16-byte payload made `uprobe` hang on Ctrl-C (see section 6.2).
 
-### 3.7 Experiment: post-processing (counts, trace, function graph)
+### 3.7 Experiment: post-processing (counts, trace, call graph, stack trace)
 
 **File:** `post.c`. Details are in [section 5](#5-post-processing-and-interpreting-results).
 
 ### 3.8 Per-CPU entry/exit pairing & filter-only subtree isolation (`staging_map`)
 
-**File:** `uprobe.bpf.c` (map `staging_map`), `uprobe.h` (`struct staged_event`, `struct thread_stage`).
+**File:** `uprobe.bpf.c` (map `staging_map`, helper `get_stage()`), `uprobe.h` (`struct staged_event`, `struct thread_stage`).
 
-At return time the first-argument register no longer holds the mbuf, and functions executed *before* the filter hook run before packet headers are inspected. Because DPDK pins each forwarding lcore 1:1 to a dedicated OS CPU, all per-core state is stored in a single lock-free 1-entry `BPF_MAP_TYPE_PERCPU_ARRAY` (`staging_map`, `sizeof(struct thread_stage) == 216` bytes, pre-allocated and zero-initialized at map creation). This eliminates `bpf_get_current_pid_tgid()`, inter-process hash-map mutex locking in `bpftime`, and a separate `depths` map:
+At return time the first-argument register no longer holds the mbuf, and functions executed *before* the filter hook run before packet headers are inspected. Because DPDK pins each forwarding lcore 1:1 to a dedicated OS CPU, all per-core state is stored in a single lock-free 1-entry `BPF_MAP_TYPE_PERCPU_ARRAY` (`staging_map`, `sizeof(struct thread_stage) == 216` bytes, pre-allocated and zero-initialized at map creation). This eliminates `bpf_get_current_pid_tgid()`, inter-process hash-map mutex locking in `bpftime`, and a separate `depths` map. If DPDK is ever run without lcore-to-CPU pinning, `uprobe.bpf.c` retains the `tid`-keyed `BPF_MAP_TYPE_HASH` + `zero_stage` + `get_stage()` implementation commented out right beside `staging_map` for a two-block toggle.
 
 * **`st->floor` (`__u32`):** number of already-flushed (emitted) open ancestor frames currently on `post.c`'s shadow stack.
 * **`st->open_depth` (`__u32`) & `st->stack[MAX_PRE_DEPTH]` (`MAX_PRE_DEPTH = 16`):** currently staged (unemitted) open ancestor frames above `st->floor`, with original `bpf_ktime_get_ns()` timestamps.
@@ -460,7 +473,7 @@ State transitions:
 
 Every ENTER/EXIT event carries a timestamp taken inside the eBPF program with `bpf_ktime_get_ns()`, right before the event is sent. The value is nanoseconds on the kernel's monotonic clock (time since boot). bpftime reads it in userspace without a system call: a `strace -f -c` of testpmd under load showed no clock-related syscalls. (strace does not show vDSO calls, so this proves that there are no syscalls, not how the time is read.) The converted UTC times were also compared with `date -u` and agree, which confirms the clock is `CLOCK_MONOTONIC`.
 
-A monotonic time is not a calendar time, so `uprobe` writes a 16-byte header at the start of `revents.bin`: `CLOCK_REALTIME` and `CLOCK_MONOTONIC` in ns, read back to back right before the event loop starts. By default (or with `-a`), `post` computes `offset = realtime - monotonic` and prints `ts + offset` as ISO 8601 UTC with nanosecond precision. With `-r`, `post` prints `ts` directly as seconds since last system boot (`[sssss.nnnnnnnnn]`, matching `dmesg`/`/proc/uptime`). Both modes work offline after a reboot or on another machine without changing `revents.bin`.
+A monotonic time is not a calendar time, so `uprobe` writes a 24-byte header at the start of `revents.bin`: `{ base, CLOCK_REALTIME_ns, CLOCK_MONOTONIC_ns }`, read back to back right before the event loop starts. By default (or with `-a`), `post` computes `offset = realtime - monotonic` and prints `ts + offset` as ISO 8601 UTC with nanosecond precision. With `-r`, `post` prints `ts` directly as seconds since last system boot (`[sssss.nnnnnnnnn]`, matching `dmesg`/`/proc/uptime`). Both modes work offline after a reboot or on another machine without changing `revents.bin`.
 
 ```
 [2026-11-13T20:53:22.091394069Z] ENTER rte_pktmbuf_read on cpu=1    # default / -a (UTC)
@@ -499,7 +512,7 @@ static __always_inline int sample_keep(struct thread_stage *st, __u32 sr) {
 
 A dropped matching call increments `st->suppressed++` and returns before flushing or updating `counters`, so all nested callees under the dropped filter hit are skipped until `do_uretprobe_match` decrements `st->suppressed--`. A kept `N`-th hit flushes its staged open ancestors into `st->floor`, updates `counters`, and traces the full filter subtree.
 
-Counts, the event trace, and the function graph therefore represent an exact deterministic `1/N` sample per CPU of the filtered traffic.
+Counts, the event trace, the call graph, and the stack trace therefore represent an exact deterministic `1/N` sample per CPU of the filtered traffic.
 
 ---
 
@@ -514,13 +527,13 @@ Run the bpftime and post-processing commands from the project directory, because
 ```
 [terminal 1]  dpdk-testpmd (interactive)       (must be /usr/local/bin/dpdk-testpmd)
 [terminal 2]  vetap.sh                         (TAP interfaces -> namespaces ns1 / ns2)
-[terminal 2]  bpftime load ./uprobe <filter> <sample_rate>   (loader + syscall server; finds testpmd via pidof)
+[terminal 2]  bpftime load ./uprobe [options]  (loader + syscall server; zero args = counts + call graph, no filter)
 [terminal 3]  bpftime attach <testpmd pid>     (injects the agent; probes become active)
 [terminal 4]  iperf3 server in ns2
 [terminal 1]  testpmd> start
 [terminal 3]  iperf3 client in ns1             (traffic flows through testpmd)
-[terminal 2]  Ctrl-C                           (flushes revents.bin / rcounts.bin)
-              ./post funcs.conf
+[terminal 2]  Ctrl-C                           (flushes enabled .bin files)
+              ./post                           (defaults to funcs.conf + auto-detected .bin outputs)
 ```
 
 > Upstream bpftime usually runs `bpftime load` and then `bpftime start <program>`. That order does not work here, because `uprobe` exits with `pid not found` if testpmd is not already running. That is why testpmd is started first and bpftime is injected with `bpftime attach`.
@@ -574,20 +587,26 @@ sudo ./vetap.sh               # after: chmod +x vetap.sh   (or: sudo sh vetap.sh
 
 The script creates two network namespaces, each holding one TAP interface. It (re)creates `ns1`, moves `tap0` into it and gives it `10.1.1.1/24`. It does the same for `ns2` with `tap1` and `10.1.1.3/24`. Both interfaces are brought up. Because the addresses are in separate namespaces, iperf3 traffic from ns1 (10.1.1.1) to ns2 (10.1.1.3) cannot take a kernel shortcut. It leaves through `tap0`, is received by testpmd on port 0, is forwarded by the **io** engine (`pkt_burst_io_forward`) to port 1, and arrives on `tap1` in ns2. Replies take the reverse path. Run the script **after** testpmd has started, because the TAP interfaces only exist while testpmd runs. Run it again after every testpmd restart.
 
-**4. Terminal 2: load the eBPF program through bpftime** (in the project directory). `uprobe` accepts an optional `-m callgraph|stack` flag (default `callgraph`) followed by six arguments: the filter `proto src_addr dst_addr src_port dst_port` (`0` = wildcard) and a `sample_rate` (`0` or `1` = keep every match, `N` ≥ 2 = keep every `N`-th match per CPU; section 3.10). It reads `funcs.conf` from the current directory by itself, so **do not pass `funcs.conf` as an argument**:
+**4. Terminal 2: load the eBPF program through bpftime** (in the project directory). Running `./uprobe` with **no arguments** traces all packets with call counts + call graph enabled, stack trace disabled, no filter, no sampling, and `funcs.conf`:
 
 ```bash
 git clone <project-repo-url> bpftime-experiments   # if you do not have the project source yet
 cd bpftime-experiments        # must contain funcs.conf
-# Call-graph mode (default): trace all packets (all wildcards, no sampling)
-sudo -E ~/.bpftime/bpftime load ./uprobe 0 0 0 0 0 0
-# Call-graph mode (explicit): only TCP packets from ns1 to ns2, keeping every 100th match
-sudo -E ~/.bpftime/bpftime load ./uprobe -m callgraph 6 10.1.1.1 10.1.1.3 0 5201 100
-# Stack-tracing mode: frame-pointer caller chains -> rstacks.bin (+ rcounts.bin, revents.bin)
-sudo -E ~/.bpftime/bpftime load ./uprobe -m stack 1 10.1.1.1 10.1.1.3 0 0 0
+
+# Default (zero args): counts + call graph ON, stack trace OFF, all packets, no sampling
+sudo -E ~/.bpftime/bpftime load ./uprobe
+
+# Call graph / events only (counts OFF, stack trace OFF)
+sudo -E ~/.bpftime/bpftime load ./uprobe -C
+
+# Stack trace only (counts OFF, call graph OFF, stack trace ON)
+sudo -E ~/.bpftime/bpftime load ./uprobe -C -G -t
+
+# All 3 features enabled, filtered to TCP ns1 -> ns2:5201, keeping every 100th match
+sudo -E ~/.bpftime/bpftime load ./uprobe -t -p 6 -s 10.1.1.1 -d 10.1.1.3 -D 5201 -r 100
 ```
 
-> The filter is one-directional. With `src_addr = 10.1.1.1` / `dst_addr = 10.1.1.3`, the replies from 10.1.1.3 (such as TCP ACKs) do not match. Use `0 0 0 0 0 0` or swap the addresses to see the other direction. A non-zero `sample_rate` thins the kept hits further; it does not change which 5-tuple matches.
+> The filter is one-directional. With `-s 10.1.1.1 -d 10.1.1.3`, replies from `10.1.1.3` (such as TCP ACKs) do not match. Omit `-s`/`-d` or swap them to see the other direction. A non-zero `-r <rate>` thins the kept hits further; it does not change which 5-tuple matches.
 
 **5. Terminal 3: attach to testpmd:**
 
@@ -627,30 +646,33 @@ testpmd> quit
 **10. Post-process** (see section 5):
 
 ```bash
-./post funcs.conf > post.txt
+./post > post.txt
 ```
 
-The output is large, because every ENTER/EXIT event is printed: about 776k lines for a 5 s iperf3 run. Open `post.txt` with `less`, or look at the counts and the graph with `head` and `sed -n '/function graph/,$p' post.txt`.
+The output is large when `-g` is enabled, because every ENTER/EXIT event is printed: about 776k lines for a 5 s iperf3 run. Open `post.txt` with `less`, or look at the counts and the graph with `head` and `sed -n '/call graph/,$p' post.txt`.
 
 ### 4.3 Sample output
 
-Below is a real output excerpt from running the current code (`./uprobe 1 10.1.1.1 10.1.1.3 0 0 0` — unidirectional ICMP requests — with `ping -c 5 10.1.1.3` across `ns1` and `ns2`, 5 matching requests and 5 non-matching replies):
+Below is a real output excerpt from running `./uprobe -p 1 -s 10.1.1.1 -d 10.1.1.3` (unidirectional ICMP requests) with `ping -c 5 10.1.1.3` across `ns1` and `ns2` (5 matching requests and 5 non-matching replies):
 
 ```
+----<function call counts>----
+
 function                            | calls          
 --------------------------------------------------
-rte_pktmbuf_read                    | 10
-rte_ipv4_hdr_len                    | 5
 rte_net_get_ptype                   | 5
-pmd_rx_burst                        | 5
-rte_eth_rx_burst                    | 5
-common_fwd_stream_receive           | 5
-pkt_burst_io_forward                | 5
+rte_pktmbuf_read                    | 10
 rte_constant_bswap16                | 40
-run_pkt_fwd_on_lcore                | 1
+rte_ipv4_hdr_len                    | 5
+pmd_rx_burst                        | 5
+pkt_burst_io_forward                | 5
+rte_eth_rx_burst                    | 5
 start_pkt_forward_on_core           | 1
+run_pkt_fwd_on_lcore                | 1
+common_fwd_stream_receive           | 5
 
 ----<entry and exit events>----
+
 [2026-12-10T00:03:40.104512340Z] ENTER start_pkt_forward_on_core on cpu=1
 [2026-12-10T00:03:40.104513210Z] ENTER run_pkt_fwd_on_lcore on cpu=1
 [2026-12-10T00:03:41.091440120Z] ENTER pkt_burst_io_forward on cpu=1
@@ -659,18 +681,18 @@ start_pkt_forward_on_core           | 1
 [2026-12-10T00:03:42.518220110Z] EXIT  run_pkt_fwd_on_lcore on cpu=1
 [2026-12-10T00:03:42.518231440Z] EXIT  start_pkt_forward_on_core on cpu=1
 
-----<function graph>----
+----<call graph>----
 
- start_pkt_forward_on_core (1)
+start_pkt_forward_on_core (1)
  └── run_pkt_fwd_on_lcore (1)
-     └── pkt_burst_io_forward (5)
-         └── common_fwd_stream_receive (5)
-             └── rte_eth_rx_burst (5)
-                 └── pmd_rx_burst (5)
-                     └── >>> rte_net_get_ptype (5) <<< [FILTER]
-                         └── rte_pktmbuf_read (10)
-                         └── rte_constant_bswap16 (40)
-                         └── rte_ipv4_hdr_len (5)
+      └── pkt_burst_io_forward (5)
+           └── common_fwd_stream_receive (5)
+                └── rte_eth_rx_burst (5)
+                     └── pmd_rx_burst (5)
+                          └── >>> rte_net_get_ptype (5) <<< [FILTER]
+                               ├── rte_pktmbuf_read (10)
+                               ├── rte_constant_bswap16 (40)
+                               └── rte_ipv4_hdr_len (5)
 ```
 
 Notice that the 5 non-matching ICMP replies, all intermediate empty polls, and all siblings outside the filter call (pre-filter `rte_pktmbuf_alloc`, post-filter `rte_pktmbuf_headroom`, and the TX path) produced zero events, leaving only the active ancestor chain into `rte_net_get_ptype [FILTER]` and its descendants.
@@ -684,43 +706,33 @@ Notice that the 5 non-matching ICMP replies, all intermediate empty polls, and a
 | File | Layout |
 |---|---|
 | `rcounts.bin` | `u64 base` (testpmd load base, the first mapping of `/usr/local/bin/dpdk-testpmd` in `/proc/<pid>/maps`), followed by repeated `{ u32 key; u64 count; }` (12 bytes each, unpadded) |
-| `revents.bin` | A 16-byte header `{ u64 realtime_ns; u64 monotonic_ns; }` (`CLOCK_REALTIME` and `CLOCK_MONOTONIC`, read when `uprobe` started), followed by repeated 16-byte records `{ u32 key; u32 cpu; u64 ts; }` in the order the perf buffer delivered them. `ts` is `bpf_ktime_get_ns()` (ns, monotonic). |
-| `rstacks.bin` | Written only in `-m stack` mode: `u64 base`, followed by repeated `{ struct path_key (272 B); u64 count; }` records capturing unique frame-pointer caller chains (`leaf`, `nframes`, `frame[32]`) and their per-chain hit counts. |
+| `revents.bin` | A 24-byte header `{ u64 base; u64 realtime_ns; u64 monotonic_ns; }` (binary load base plus `CLOCK_REALTIME` and `CLOCK_MONOTONIC`, read when `uprobe` started), followed by repeated 16-byte records `{ u32 key; u32 cpu; u64 ts; }` in the order the perf buffer delivered them. `ts` is `bpf_ktime_get_ns()` (ns, monotonic). |
+| `rstacks.bin` | Written when `-t` is enabled: `u64 base`, followed by repeated `{ struct path_key (272 B); u64 count; }` records capturing unique frame-pointer caller chains (`leaf`, `nframes`, `frame[32]`) and their per-chain hit counts. |
 
-`key` is `KEY_ENCODE(runtime_IP, is_exit)` = `(u32)((runtime_IP << 1) | is_exit)`.
+`key` is `KEY_ENCODE(runtime_IP, is_exit)` = `(u32)((runtime_IP << 1) | is_exit)`. Because every `.bin` file begins with `u64 base`, `post` decodes any enabled subset of features independently.
 
-Older `revents.*` files (8-byte records, or no 16-byte header) cannot be read by the current `post`. `uprobe` rewrites `revents.bin` on every run, so this only matters for traces saved from older versions.
+Older `revents.*` files (8-byte records, or 16-byte headers without `base`) cannot be read by the current `post`. `uprobe` rewrites enabled `.bin` files and removes stale disabled `.bin` files on every run.
 
 ### 5.2 What `post` does
 
 ```bash
-./post [-a | -r] [-m callgraph|stack] [function mappings file]
+./post [-a | -r] [-c] [-g] [-t] [function mappings file]
 ```
 
 * **`-a`** (default when omitted): print absolute UTC timestamps (`[YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ]`).
 * **`-r`**: print boot-relative `CLOCK_MONOTONIC` timestamps (`[%5s.%09ns]`, e.g. `[  123.456789012]`). `-a` and `-r` are mutually exclusive.
-* **`-m callgraph|stack`**: optional mode override. When omitted (auto-detect), `post` prints every available section whose `.bin` file is present (`rcounts.bin` → `----<function call counts>----`, `revents.bin` → `----<entry and exit events>----` & `----<function graph>----`, `rstacks.bin` → `libelf`-symbolized `----<caller graph>----`). Passing `-m callgraph` restricts graph output to `----<function graph>----`; passing `-m stack` restricts graph output to `----<caller graph>----`.
+* **`-c` / `-g` / `-t`**: explicitly select sections to print (`-c` → `----<function call counts>----` from `rcounts.bin`, `-g` → `----<entry and exit events>----` & `----<call graph>----` from `revents.bin`, `-t` → `----<stack trace>----` from `rstacks.bin`). When none of `-c`/`-g`/`-t` are passed (auto-detect), `post` prints every section whose `.bin` file exists.
 * **`[function mappings file]`**: optional; defaults to `funcs.conf` in the current working directory when omitted.
 
 1. **Mapping:** reads `name offset...` lines via `parse_conf()` into up to 64 `(offset, name)` pairs.
-2. **Address decoding:** for every key it computes `is_exit = KEY_IS_EXIT(key)` and `offset = KEY_DECODE_OFF(key, base)`, which removes the ASLR base and entry/exit bit. Unmapped offsets are ignored before updating the shadow stack or graph.
-3. **Call counts:** prints an aligned table (`function | calls`) for every counter whose offset is listed in the mapping file.
-4. **Event trace:** reads and validates the 16-byte clock header, then prints either `[<UTC time>] ENTER/EXIT name on cpu=N` (default / `-a`, ISO 8601 UTC with nanoseconds) or `[<boot seconds>.<ns>] ENTER/EXIT name on cpu=N` (`-r`, time since last boot) in file order.
-5. **Function graph:** replays mapped events against a shadow call stack (max depth `MAX_DEPTH` = 1024, max edges `MAX_EDGE = (FUNC + 1) * FUNC` = 4160):
-   * on **ENTER**, it records an edge `(caller = top of stack or 0, callee)` and increments the edge's count (bounds-checked against `MAX_EDGE`), then pushes the callee;
-   * on **EXIT**, it pops the stack when `st.depth > 0` (orphan EXITs at depth 0 are ignored).
-   
-   It prints each root call and its children recursively as an indented tree (` └── callee (count)`), highlighting the filter anchor (`maps[0]`, the first offset in `funcs.conf`) as `>>> name (count) <<< [FILTER]`, and tracking the active ancestor path to break cycles (`[cycle]`) and guard against excessive depth.
-
-```c
-if (is_exit && st.depth > 0)       // remove from stack
-    st.depth--;
-else if (!is_exit) {               // is entry, create edge or increment count
-    e = (struct edge){ .caller = 0, .callee = key, .count = 1 };
-    if (st.depth > 0) e.caller = st.addrs[st.depth - 1];
-    ...
-}
-```
+2. **Address decoding:** each `.bin` reader reads `base` from its own file header and computes `is_exit = KEY_IS_EXIT(key)` and `offset = KEY_DECODE_OFF(key, base)`. Unmapped offsets in `revents.bin` are skipped before updating the shadow stack.
+3. **Call counts (`----<function call counts>----`):** prints an aligned table (`function | calls`) in `funcs.conf` order for every counter present in `rcounts.bin`.
+4. **Event trace (`----<entry and exit events>----`):** reads the 24-byte `{ base, realtime_ns, monotonic_ns }` header, then prints either UTC (`-a`, default) or boot-relative (`-r`) ENTER/EXIT lines in file order.
+5. **Call graph (`----<call graph>----`):** replays mapped `revents.bin` events against a shadow call stack (max depth `MAX_DEPTH` = 1024) into a dynamic `struct graph`:
+   * on **ENTER**, records edge `(caller = top of stack or 0, callee)` and pushes `callee`;
+   * on **EXIT**, pops the stack when `depth > 0`.
+   Prints each root call and its children recursively using box-drawing connectors (`├──` / `└──`), highlighting the filter anchor (`funcs.conf` line 1) as `>>> name (count) <<< [FILTER]` (in yellow on a TTY) and breaking cycles with `[cycle]`.
+6. **Stack trace (`----<stack trace>----`):** loads `SHT_SYMTAB` function symbols from `BINARY` via `libelf`, maps each `rstacks.bin` frame-pointer chain to top-down `(caller, callee)` edges in the same `struct graph`, and prints the merged tree with `[FILTER]` highlighting.
 
 ### 5.3 Interpreting the results
 
@@ -738,14 +750,14 @@ else if (!is_exit) {               // is entry, create edge or increment count
 
 | Symptom (message printed by the tools) | Likely cause / fix |
 |---|---|
-| `usage: ./uprobe <proto> <src_addr> <dst_addr> <src_port> <dst_port> <sample_rate> (use 0 as wildcard)` | `uprobe` needs exactly 6 arguments. Use `0 0 0 0 0 0` for "every IPv4 packet, no sampling". |
-| `invalid protocol: ...` / `invalid source port: ...` / `invalid destination port: ...` / `invalid sample rate: ...` | Numeric argument is negative, non-numeric, has trailing characters, or exceeds its integer range (`proto`: 0–255, ports: 0–65535, `sample_rate`: 0–`UINT32_MAX`). |
-| `failed to fopen funcs.conf` | `funcs.conf` is not in the current directory. Run from the project directory. |
+| `at least one feature (-c, -g, -t) must be enabled` | All three feature toggles (`-C -G -T`) were disabled. Leave at least one feature enabled. |
+| `invalid protocol: ...` / `invalid source port: ...` / `invalid destination port: ...` / `invalid sample rate: ...` | Numeric argument is negative, non-numeric, has trailing characters, or exceeds its integer range (`-p`: 0–255, `-S`/`-D`: 0–65535, `-r`: 0–`UINT32_MAX`). |
+| `failed to fopen funcs.conf` | `funcs.conf` is not in the current directory. Run from the project directory or pass `-f <path>`. |
 | `invalid offset '...' in funcs.conf` / `no offsets found in funcs.conf` | Malformed `funcs.conf`. It must be space/tab-separated, with non-negative offsets in hex (`0x..`) or decimal. |
 | `pid not found` | testpmd is not running, or its process name is not `dpdk-testpmd`. Start testpmd **before** `uprobe`. |
-| `bin base not found` | testpmd was not started from `/usr/local/bin/dpdk-testpmd`, for example `./build/app/dpdk-testpmd`. Install it with `meson install` or change `BINARY` in `uprobe.c`. |
-| `usage: ...` right after `bpftime load ./uprobe funcs.conf ...` | `funcs.conf` was passed as an argument. `uprobe` reads it from the current directory; pass only the 5 filter arguments and `sample_rate`. |
-| `failed to pass target flow to eBPF` | The loader could not write the 5-tuple filter and `sample_rate` into `target`. Check the libbpf message on stderr. |
+| `bin base not found` | testpmd was not started from `/usr/local/bin/dpdk-testpmd`, for example `./build/app/dpdk-testpmd`. Install it with `meson install` or change `BINARY` in `uprobe.h`. |
+| `unexpected argument: ...` | `uprobe` uses `getopt()` flags (`-p`, `-s`, `-d`, `-S`, `-D`, `-r`, `-f`, `-c/-C`, `-g/-G`, `-t/-T`) rather than positional arguments. Run `./uprobe -h` to see all options. |
+| `failed to pass target config to eBPF` | The loader could not write the filter, sample rate, and feature mask into `target`. Check the libbpf message on stderr. |
 | `Cannot find device "tap0"` from `vetap.sh` | testpmd is not running (the TAP interfaces exist only while it runs), or `vetap.sh` already moved them into the namespaces. |
 | iperf3 client cannot connect | Forwarding not started (`testpmd> start`), or the namespaces were not recreated after a testpmd restart. Check with `sudo ip netns exec ns1 ping -c 3 10.1.1.3`. |
 | bpftime looks for libraries under `/root/.bpftime` | Run it with `sudo -E` so your `HOME` (and `~/.bpftime`) is kept. |
@@ -755,7 +767,7 @@ else if (!is_exit) {               // is entry, create edge or increment count
 | Build cannot find `vmlinux.h` / bpftool sources | Ensure `BPFTROOT` points to your bpftime checkout and run `git submodule update --init --recursive` inside it. |
 | `rcounts.bin` empty or missing | The loader was killed with SIGKILL, or exited on an error. Counts are written only after a clean SIGINT/SIGTERM. |
 | `post`: `call stack exceeded MAX_DEPTH (1024), aborting` | Many ENTER events without matching EXIT events. Usually events were lost from the perf buffer, or the loader was stopped while many calls were still open. |
-| `post`: `edge table exceeded MAX_EDGE (4160), ignoring further edges` | More than 4160 distinct `(caller, callee)` offset pairs were encountered; extra edges are safely dropped. |
+| `post`: `no trace files found (rcounts.bin, revents.bin, rstacks.bin)` | No `.bin` trace files exist in the current directory. Run `uprobe` first or pass explicit flags after capturing a trace. |
 | `post` prints nothing for some functions | They are called outside `offs[0]` (while `depths[tid] == 0`), or the mapping/offset does not match the decoded address. |
 | `post` prints absurd times, or `could not read header from revents.bin` | `revents.bin` is truncated or comes from an older incompatible format. Capture a new trace with the current `uprobe`. |
 | `uprobe` does not exit on Ctrl-C | The event payload passed to `bpf_perf_event_output` is larger than 12 bytes. Under bpftime v0.9.0 a 16-byte payload hung the loader (root cause not found). Keep the payload at 12 bytes or less, and test Ctrl-C after every change to it. |
@@ -766,13 +778,13 @@ else if (!is_exit) {               // is entry, create edge or increment count
 2. **Per-CPU state assumes pinned worker threads.** `staging_map` is a lock-free 1-entry `BPF_MAP_TYPE_PERCPU_ARRAY`, which matches DPDK's pinned 1:1 lcore-to-CPU model (no thread migration or two traced threads sharing one CPU). Active call emission caps `st->floor + st->depth` at `MAX_DEPTH` (1024) while keeping ENTER/EXIT pairing balanced.
 3. **Exit address decoding.** `post` assumes that the IP seen in the uretprobe decodes to the same function offset as the entry. With kernel uretprobes, the IP at return is the caller's return address. Under bpftime v0.9.0, the exit-probe address decodes to the same function as the entry; this was verified in a test run.
 4. **Inlined call sites are invisible.** The `funcs.conf` offsets are real `FUNC` symbols (out-of-line LOCAL copies of `static inline` helpers, section 3.1.1), so they have a normal call and return. Calls that the compiler inlined into their caller have no symbol and are never probed, so counts cover only the out-of-line copies you listed.
-5. **Packet parsing scope:** wildcard filters (`0 0 0 0 0`) match all packet types without reading packet bytes. Filtered mode supports untagged Ethernet II, up to 2 VLAN tags (`0x8100`/`0x88a8`), IPv4 with variable `IHL`, single-level `IPIP`/`GRE` (RFC 2784/2890 inner IPv4) fallback, IPv6 (`nexthdr` + L4 ports when `saddr`/`daddr` are `0`; no IPv6 extension header walking or IPv6 CLI addresses), and TCP/UDP/SCTP L4 ports, all bounds-checked against `mbuf->data_len` on the first segment (`buf_addr + data_off`).
+5. **Packet parsing scope:** wildcard filters (`!tf->has_filter`, default) match all packets without reading packet bytes. Filtered mode parses untagged Ethernet II (`0x0800`) + fixed 20-byte IPv4 (`version == 4`) + TCP/UDP ports (offsets 34/36), bounds-checked against `mbuf->data_len` on the first segment (`buf_addr + data_off`). VLAN tags, IPv4 options, tunnels, and IPv6 are not parsed in filtered mode.
 6. **Little-endian only:** `NORD_ETH_P_IP` is hard-coded as `0x0008`.
-7. **Hard-coded paths:** `/usr/local/bin/dpdk-testpmd`, `funcs.conf`, `revents.bin`, `rcounts.bin`. `pidof` takes the **first** PID when several testpmd instances are running.
-8. **Size limits:** `uprobe`, `counters`, and `post` all share the same cap of 64 unique offsets (`FUNC`). `post` keeps at most `65*64` (4160, bounds-checked) graph edges. Duplicate offsets in `funcs.conf` emit a warning and are skipped; exceeding `FUNC` fails with an error rather than truncating silently.
+7. **Default paths:** `/usr/local/bin/dpdk-testpmd`, `funcs.conf` (overridable via `-f` on `uprobe` or positional arg on `post`), `revents.bin`, `rcounts.bin`, `rstacks.bin`. `pidof` takes the **first** PID when several testpmd instances are running.
+8. **Size limits:** `uprobe`, `counters`, and `post` all share the same cap of 64 unique offsets (`FUNC`). Duplicate offsets in `funcs.conf` emit a warning and are skipped; exceeding `FUNC` fails with an error rather than truncating silently.
 9. **32-bit keys:** `IP << 1` is truncated to 32 bits. Decoding works only if the offset inside the binary is below 2 GiB, which holds for testpmd.
-10. **Counts only on clean exit.** The map is dumped after the poll loop ends (using `sigaction()` without `SA_RESTART` to interrupt `perf_buffer__poll()` promptly).
-11. **`post` allocates its edge table on the heap (`calloc`) and uses linear search.** That is fine for the small configs used here.
+10. **Counts and stack traces only on clean exit.** Both maps are dumped after the poll/wait loop ends (using `sigaction()` without `SA_RESTART` to interrupt `perf_buffer__poll()` / `pause()` promptly).
+11. **`post` grows its graph edge list dynamically on the heap** and uses linear search, which is fast for the small configs used here.
 12. The **offsets in `funcs.conf` are build-specific.** They must be regenerated with `readelf` (section 3.1.1) whenever testpmd is rebuilt.
 13. **Event payload is limited to 12 bytes.** Payloads of 4, 8 and 12 bytes were tested and work. With 16 bytes, `uprobe` hangs on Ctrl-C under bpftime v0.9.0. The cause is unknown: `bpf_perf_event_output` and bpftime's perf buffer have no size check that explains it. Adding fields to the event (for example the pid) needs this limit to be understood first.
 14. **The UTC offset is fixed when the loader starts.** The two clock reads are separate calls (an error of tens of nanoseconds), and a later step of the wall clock (manual change, NTP step) is not reflected in a trace that was already written.
